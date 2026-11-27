@@ -117,7 +117,7 @@ foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root 'app') -Recurse -F
         "FM1_SCRIPT": (sdk / "WebUpdate.js").read_text(),
         "FM1_SIM_SCRIPT": (sdk / "Simulator.js").read_text(),
         "FM1_SAMPLE_SCRIPT": (sdk / "Samples.js").read_text(),
-        "FM1_NOTICES": html.escape("SMK37 Schwung controller beta. " + source_name + "\n\n" + notices),
+        "FM1_NOTICES": html.escape("movave SMK37 controller beta. " + source_name + "\n\n" + notices),
     }
     for token, value in replacements.items():
         needle = f"/*{token}*/"

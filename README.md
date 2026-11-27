@@ -1,6 +1,6 @@
-# SMK37 Schwung surface
+# movave
 
-This project pairs a dedicated M-VAVE SMK-37 Elite controller firmware with an
+movave pairs a dedicated M-VAVE SMK-37 Elite controller firmware with an
 external surface driver in Schwung on Ableton Move. Beta 1 is a bench build.
 The keyboard and Move endpoints have been compiled and tested together in a
 device-free loopback. Physical installation and transport validation are open.
