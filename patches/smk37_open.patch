@@ -1,0 +1,758 @@
+From fc58884cae8d88fb379bad1b0cae3ddfcbb19eb6 Mon Sep 17 00:00:00 2001
+From: James Draper <draperjames@Jamess-MacBook-Pro-2.local>
+Date: Thu, 26 Nov 2026 21:46:35 -0500
+Subject: [PATCH] Build the SMK37 Schwung controller firmware
+
+Includes uncommitted Beta 2 changes. Apply with git apply.
+---
+ app/midi_router.c    |   4 +
+ app/project.c        |   8 ++
+ app/schwung_remote.c | 378 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ app/schwung_remote.h |  25 ++++
+ app/screen.c         | 107 +++++++++++++++
+ app/smk37_controls.c |  19 +++
+ app/transfer.c       |   3 +
+ app/version.h        |   6 +-
+ 8 files changed, 547 insertions(+), 3 deletions(-)
+
+diff --git a/app/midi_router.c b/app/midi_router.c
+index 8f2af58..56ca52d 100644
+--- a/app/midi_router.c
++++ b/app/midi_router.c
+@@ -369,6 +369,9 @@ int groove_midi_clock_accept(unsigned source, uint8_t status)
+ }
+ void fm1_app_midi_received(unsigned source, const uint8_t *m, size_t n)
+ {
++#ifndef FM1_OPEN_WEB
++    (void)source; (void)m; (void)n;
++#else
+     if (source >= 3 || !m || !n || n > 3) return;
+     unsigned clock = m[0] == 0xf8 || m[0] == 0xfa || m[0] == 0xfb || m[0] == 0xfc || m[0] == 0xf2;
+     if (clock && !groove_midi_clock_accept(source, m[0])) return;
+@@ -378,5 +381,6 @@ void fm1_app_midi_received(unsigned source, const uint8_t *m, size_t n)
+         unsigned ports = config.thru & 7U & ~(1U << source) & fm1_midi_output_ports();
+         enqueue(2, THRU_OWNER + (m[0] & 15U), ports, m[0], n > 1 ? m[1] : 0, n > 2 ? m[2] : 0);
+     }
++#endif
+ }
+ uint32_t groove_midi_dropped(void) { return dropped; }
+diff --git a/app/project.c b/app/project.c
+index e472be1..d9552c5 100644
+--- a/app/project.c
++++ b/app/project.c
+@@ -855,12 +855,20 @@ void groove_project_poll(void)
+         if (r != FM1_FLASH_BUSY) { session_pending = 0; if (r) settings_result = r; }
+     }
+     if (role_pending == 2) {
++#ifdef FM1_OPEN_WEB
+         unsigned flags = groove_settings_radio_flags();
+         unsigned features = flags & GROOVE_RADIO_ON ? flags >> 1 : 0;
++#else
++        unsigned features = FM1_BT_MIDI;
++#endif
+         if (!fm1_bluetooth_configure(features)) role_pending = 1;
+     }
+     if (role_pending == 1) {
++#ifdef FM1_OPEN_WEB
+         int r = fm1_ble_set_role(settings.role);
++#else
++        int r = fm1_ble_set_role(FM1_BLE_PERIPHERAL);
++#endif
+         if (!r || (r != -2 && r != -3))
+             role_pending = 0;
+     }
+diff --git a/app/schwung_remote.c b/app/schwung_remote.c
+new file mode 100644
+index 0000000..c822c5d
+--- /dev/null
++++ b/app/schwung_remote.c
+@@ -0,0 +1,378 @@
++/* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
++#include "schwung_remote.h"
++
++#include <string.h>
++
++#include "smk37_controls.h"
++
++#ifdef FM1_HOST_TEST
++#include <stdatomic.h>
++#define SHARED_WORD _Atomic(unsigned)
++#else
++#define SHARED_WORD volatile unsigned
++#endif
++
++enum { WIRE_VERSION = 1, FRAME = 36, TIMEOUT = 2400, INPUT_CAPACITY = 16 };
++enum { PROBE = 1, EXIT, STATE, TEXT, HELLO = 65, TURN, FADER, ACTION };
++enum { SLOT, PAGE, COMPONENT, MODE, SELECT, MUTE, SOLO, SHIFT, TRANSPORT };
++enum { INSTRUMENT, MIXER, BROWSER, DRUM };
++/* Physical scanner IDs. Printed names follow the Open SDK button map. */
++enum { BUTTON_SHIFT = 0, BUTTON_OCTAVE_DOWN = 4, BUTTON_OCTAVE_UP = 5, BUTTON_MODE = 7,
++    BUTTON_COMPONENT = 10, BUTTON_HOME = 12, BUTTON_PAGE = 13, BUTTON_PLAY = 16, BUTTON_RECORD = 17 };
++enum { OCTAVE_RANGE = 3 };
++
++static SHARED_WORD armed;
++static unsigned session, port, revision, have_state, dirty, hello_pending, turn_cursor, last_input;
++static uint32_t last_probe;
++static struct schwung_remote_view view;
++static int8_t turns[8];
++static uint8_t faders[4], known_faders, dirty_faders;
++static uint8_t shift, fader_seed, pedal, modwheel, bend = 64;
++static uint16_t sustain_channels, panic_channels[3], pitch_channels, modulation_channels;
++static uint8_t note_channels[53], note_values[53], release_pending[53];
++static int8_t octave;
++static struct command { uint8_t key, value; } commands[INPUT_CAPACITY];
++static unsigned command_read, command_write;
++
++/* Single producer: SDK routing task. Single consumer: control task. */
++static struct rx_frame { uint8_t data[FRAME], length, source; } incoming[INPUT_CAPACITY];
++static SHARED_WORD input_read, input_write;
++
++static void barrier(void)
++{
++#ifndef FM1_HOST_TEST
++    __asm__ volatile("csync" ::: "memory");
++#endif
++}
++
++static int send_frame(unsigned op, const uint8_t *data, unsigned n)
++{
++    uint8_t frame[FRAME] = {0xf0, 0x7d, 'S', 'M', WIRE_VERSION, (uint8_t)op,
++        (uint8_t)(session & 127U), (uint8_t)(session >> 7)};
++    if (n) memcpy(frame + 8, data, n);
++    unsigned sum = 0;
++    for (unsigned i = 1; i < 8 + n; ++i) sum += frame[i];
++    frame[8 + n] = (uint8_t)(-sum & 127U);
++    frame[9 + n] = 0xf7;
++    return fm1_midi_send_port(port, frame, n + 10);
++}
++
++static int midi(unsigned p, unsigned st, unsigned a, unsigned b)
++{
++    const uint8_t data[3] = {(uint8_t)st, (uint8_t)a, (uint8_t)b};
++    return fm1_midi_send_port(p, data, (st & 0xf0U) == 0xd0U ? 2 : 3);
++}
++
++/* Pitch a new press plays. Held notes keep their own pitch in note_values. */
++static unsigned note(unsigned owner)
++{
++    return owner < 37 ? (unsigned)(48 + 12 * octave + (int)owner) : 36 + owner - 37;
++}
++
++void schwung_remote_panic(void)
++{
++    if (port) {
++        uint16_t channels = sustain_channels | pitch_channels | modulation_channels;
++        for (unsigned i = 0; i < 53; ++i)
++            if (note_channels[i]) channels |= (uint16_t)(1U << (note_channels[i] - 1U));
++        panic_channels[port] |= channels;
++    }
++    memset(note_channels, 0, sizeof note_channels);
++    memset(release_pending, 0, sizeof release_pending);
++    sustain_channels = pitch_channels = modulation_channels = 0;
++    shift = pedal = modwheel = 0;
++    bend = 64;
++    command_read = command_write;
++    memset(turns, 0, sizeof turns);
++}
++
++static void clear_session(void)
++{
++    schwung_remote_panic();
++    port = session = have_state = hello_pending = dirty_faders = 0;
++    memset(&view, 0, sizeof view);
++    view.octave = octave;
++    dirty = 1;
++}
++
++unsigned schwung_remote_armed(void) { return armed; }
++
++void schwung_remote_arm(unsigned enable)
++{
++    if (enable == armed) return;
++    clear_session();
++    fader_seed = 0;
++    armed = enable;
++}
++
++int schwung_remote_receive(unsigned source, const uint8_t *m, size_t n)
++{
++    if (!m || n < 4 || m[0] != 0xf0 || m[1] != 0x7d || m[2] != 'S' || m[3] != 'M')
++        return 0;
++    if (!armed || (source != FM1_MIDI_USB && source != FM1_MIDI_BLE) ||
++        n < 10 || n > FRAME || m[n - 1] != 0xf7) return 1;
++    const unsigned w = input_write;
++    if (w - input_read >= INPUT_CAPACITY) return 1;
++    struct rx_frame *frame = &incoming[w % INPUT_CAPACITY];
++    memcpy(frame->data, m, n);
++    frame->source = (uint8_t)source;
++    frame->length = (uint8_t)n;
++    barrier();
++    input_write = w + 1;
++    fm1_control_request();
++    return 1;
++}
++
++static void process(const struct rx_frame *frame, uint32_t now)
++{
++    const uint8_t *m = frame->data;
++    const unsigned n = frame->length;
++    unsigned sum = 0;
++    for (unsigned i = 1; i + 1 < n; ++i) {
++        if (m[i] > 127) return;
++        sum += m[i];
++    }
++    if ((sum & 127U) || m[4] != WIRE_VERSION) return;
++    unsigned token = m[6] | ((unsigned)m[7] << 7);
++    unsigned op = m[5], count = n - 10;
++    const uint8_t *d = m + 8;
++    if (op == PROBE && !count && token && (!port || port == frame->source)) {
++        if (session != token) {
++            clear_session();
++            port = frame->source;
++            session = token;
++            view.transport = (uint8_t)port;
++            dirty_faders = known_faders;
++        }
++        last_probe = now;
++        hello_pending = 1;
++        return;
++    }
++    if (!port || frame->source != port || token != session) return;
++    if (op == EXIT && !count) {
++        clear_session();
++    } else if (op == STATE && count == 10 && d[1] < 4 && d[2] <= DRUM &&
++               d[5] == port && d[6] < 16 && d[7] < 16 && d[8] <= 16 && d[9] < 2) {
++        if (!have_state || d[0] != revision) {
++            memset(view.text, 0, sizeof view.text);
++            dirty = 1;
++        }
++        uint8_t *fields[] = {&view.slot, &view.mode, &view.page, &view.pages,
++            &view.muted, &view.soloed, &view.channel};
++        for (unsigned i = 0; i < sizeof fields / sizeof fields[0]; ++i) {
++            const uint8_t value = d[1 + i + (i >= 4)];
++            if (*fields[i] != value) { *fields[i] = value; dirty = 1; }
++        }
++        if (view.flags != d[9]) { view.flags = d[9]; dirty = 1; }
++        have_state = 1;
++        revision = d[0];
++    } else if (op == TEXT && have_state && count >= 2 && d[0] == revision && d[1] < SCHWUNG_TEXT_ROWS) {
++        char *row = view.text[d[1]];
++        for (unsigned i = 2; i < count; ++i)
++            if (d[i] != 31 && (d[i] < 32 || d[i] > 126)) return;
++        if (strlen(row) != count - 2 || memcmp(row, d + 2, count - 2)) {
++            memcpy(row, d + 2, count - 2);
++            row[count - 2] = 0;
++            dirty = 1;
++        }
++    }
++}
++
++static int recover(unsigned p)
++{
++    if (!panic_channels[p]) return 0;
++    unsigned ch = (unsigned)__builtin_ctz(panic_channels[p]);
++    if (midi(p, 0xb0 | ch, 64, 0) || midi(p, 0xb0 | ch, 123, 0) ||
++        midi(p, 0xe0 | ch, 0, 64) || midi(p, 0xb0 | ch, 1, 0) ||
++        midi(p, 0xd0 | ch, 0, 0)) return 1;
++    panic_channels[p] &= (uint16_t)~(1U << ch);
++    return 1;
++}
++
++static void release(unsigned i)
++{
++    unsigned current = note_channels[i];
++    if (!current) return;
++    unsigned key = note_values[i];
++    for (unsigned j = 0; j < 53; ++j) {
++        if (i == j || note_channels[j] != current || note_values[j] != key || release_pending[j]) continue;
++        note_channels[i] = release_pending[i] = 0;
++        return;
++    }
++    if (midi(port, 0x80U | (current - 1U), key, 0)) {
++        release_pending[i] = 1;
++    } else {
++        note_channels[i] = release_pending[i] = 0;
++    }
++}
++
++static void action(unsigned key, unsigned value)
++{
++    if (!port || command_write - command_read >= sizeof commands / sizeof commands[0]) return;
++    commands[command_write++ % (sizeof commands / sizeof commands[0])] =
++        (struct command){(uint8_t)key, (uint8_t)value};
++}
++
++static void controller(unsigned st, unsigned data, unsigned value, unsigned channel, uint16_t *channels, unsigned neutral)
++{
++    uint16_t targets = *channels;
++    if (channel) targets |= (uint16_t)(1U << (channel - 1U));
++    for (unsigned ch = 0; targets; ++ch, targets >>= 1) {
++        if (!(targets & 1U)) continue;
++        if (!midi(port, st | ch, data, value)) {
++            if (value == neutral) *channels &= (uint16_t)~(1U << ch);
++            else *channels |= (uint16_t)(1U << ch);
++        } else if (value == neutral && (*channels & (1U << ch))) {
++            panic_channels[port] |= (uint16_t)(1U << ch);
++        }
++    }
++}
++
++void schwung_remote_event(unsigned kind, unsigned id, int value)
++{
++    if (kind == SMK37_FADER && id < 4) {
++        faders[id] = (uint8_t)value;
++        known_faders |= (uint8_t)(1U << id);
++        dirty_faders |= (uint8_t)(1U << id);
++        return;
++    }
++    if (kind == SMK37_BUTTON && id == BUTTON_SHIFT) {
++        shift = !!value;
++        action(SHIFT, shift);
++        return;
++    }
++    if (!port) return;
++    if (kind == SMK37_BUTTON && value) {
++        switch (id) {
++        case BUTTON_MODE: action(MODE, view.mode == DRUM ? INSTRUMENT : DRUM); break;
++        case BUTTON_COMPONENT: action(COMPONENT, !shift); break;
++        case BUTTON_HOME: action(MODE, INSTRUMENT); break;
++        case BUTTON_PAGE: action(PAGE, !shift); break;
++        case BUTTON_PLAY: action(TRANSPORT, 0); break;
++        case BUTTON_RECORD: action(TRANSPORT, 1); break;
++        case BUTTON_OCTAVE_DOWN:
++        case BUTTON_OCTAVE_UP: {
++            /* Local to the keyboard. Shift returns to the centre octave. */
++            int next = shift ? 0 : octave + (id == BUTTON_OCTAVE_UP ? 1 : -1);
++            if (next >= -OCTAVE_RANGE && next <= OCTAVE_RANGE && next != octave) {
++                octave = (int8_t)next;
++                view.octave = octave;
++                dirty = 1;
++            }
++            break;
++        }
++        default: break;
++        }
++    } else if (kind == SMK37_ENCODER && id < 8) {
++        int sum = turns[id] + value;
++        turns[id] = (int8_t)(sum > 63 ? 63 : (sum < -63 ? -63 : sum));
++    } else if (kind == SMK37_PAD && id < 16 && (shift || view.mode != DRUM) &&
++               !(note_channels[37 + id] && !value)) {
++        if (!value) return;
++        if (id < 4) action(SLOT, id);
++        else if (id < 8) action(MODE, id - 4);
++        else if (view.mode == MIXER) action(id < 12 ? MUTE : SOLO, id & 3U);
++        else action(SELECT, id - 8);
++    } else if ((kind == SMK37_KEY && id < 37) || (kind == SMK37_PAD && id < 16)) {
++        unsigned i = kind == SMK37_KEY ? id : id + 37;
++        if (!value) { release(i); return; }
++        unsigned channel = view.channel;
++        if (!channel || note_channels[i] || panic_channels[port]) return;
++        unsigned ch = channel - 1;
++        if (kind == SMK37_KEY) {
++            uint16_t bit = (uint16_t)(1U << ch);
++            if (pedal && !(sustain_channels & bit)) controller(0xb0, 64, 127, channel, &sustain_channels, 0);
++            if (bend != 64 && !(pitch_channels & bit)) controller(0xe0, 0, bend, channel, &pitch_channels, 64);
++            if (modwheel && !(modulation_channels & bit)) controller(0xb0, 1, modwheel, channel, &modulation_channels, 0);
++        }
++        const unsigned pitch = note(i);
++        for (unsigned j = 0; j < 53; ++j) {
++            if (note_channels[j] != channel || note_values[j] != pitch) continue;
++            if (release_pending[j]) return;
++            note_channels[i] = (uint8_t)channel;
++            note_values[i] = (uint8_t)pitch;
++            return;
++        }
++        if (!midi(port, 0x90 | ch, pitch, (unsigned)value)) {
++            note_channels[i] = (uint8_t)channel;
++            note_values[i] = (uint8_t)pitch;
++        }
++    } else if (kind == SMK37_PRESSURE && id < 16 && note_channels[37 + id]) {
++        (void)midi(port, 0xa0U | (note_channels[37 + id] - 1U), note_values[37 + id], (unsigned)value);
++    } else if (kind == SMK37_PEDAL) {
++        pedal = value >= 64;
++        controller(0xb0, 64, pedal ? 127U : 0U, view.channel, &sustain_channels, 0);
++    } else if (kind == SMK37_FADER && id == 4) {
++        bend = (uint8_t)value;
++        controller(0xe0, 0, bend, view.channel, &pitch_channels, 64);
++    } else if (kind == SMK37_FADER && id == 5) {
++        modwheel = (uint8_t)value;
++        controller(0xb0, 1, modwheel, view.channel, &modulation_channels, 0);
++    }
++}
++
++void schwung_remote_poll(void)
++{
++    const uint32_t now = fm1_millis();
++    if (port && (now - last_probe >= TIMEOUT || !(fm1_midi_ready_ports() & (1U << port)))) clear_session();
++    for (unsigned i = 0; i < 4; ++i) {
++        unsigned r = input_read;
++        if (r == input_write) break;
++        barrier();
++        if (armed) process(&incoming[r % INPUT_CAPACITY], now);
++        barrier();
++        input_read = r + 1;
++    }
++    unsigned ready = fm1_midi_ready_ports();
++    for (unsigned p = FM1_MIDI_USB; p <= FM1_MIDI_BLE; ++p)
++        if (ready & (1U << p)) (void)recover(p);
++    if (!port || panic_channels[port]) return;
++    for (unsigned i = 0; i < 53; ++i) if (release_pending[i]) {
++        release(i);
++        if (release_pending[i]) return;
++    }
++    if (hello_pending) {
++#ifdef SMK37_MODEL_PRO
++        const unsigned model = 2;
++#else
++        const unsigned model = 1;
++#endif
++        const uint8_t hello[3] = {(uint8_t)model, (uint8_t)port, 7};
++        if (!send_frame(HELLO, hello, sizeof hello)) hello_pending = 0;
++        return;
++    }
++    if (!have_state || now - last_input < 8U) return;
++    uint8_t payload[2];
++    if (command_read != command_write) {
++        const struct command c = commands[command_read % (sizeof commands / sizeof commands[0])];
++        payload[0] = c.key; payload[1] = c.value;
++        if (!send_frame(ACTION, payload, 2)) ++command_read;
++    } else if (dirty_faders && (!fader_seed || !(turn_cursor & 1U))) {
++        unsigned id = (unsigned)__builtin_ctz(dirty_faders);
++        payload[0] = (uint8_t)id; payload[1] = faders[id];
++        if (!send_frame(FADER, payload, 2)) {
++            dirty_faders &= (uint8_t)~(1U << id);
++            fader_seed = 1;
++        }
++        ++turn_cursor;
++    } else {
++        unsigned i;
++        for (i = 0; i < 8; ++i) {
++            unsigned id = (turn_cursor + i) & 7U;
++            if (!turns[id]) continue;
++            payload[0] = (uint8_t)id; payload[1] = (uint8_t)(64 + turns[id]);
++            if (!send_frame(TURN, payload, 2)) turns[id] = 0;
++            turn_cursor = id + 1;
++            break;
++        }
++        if (i == 8) { ++turn_cursor; return; }
++    }
++    last_input = now;
++}
++
++const struct schwung_remote_view *schwung_remote_view(void)
++{
++    if (!dirty) return NULL;
++    dirty = 0;
++    return &view;
++}
+diff --git a/app/schwung_remote.h b/app/schwung_remote.h
+new file mode 100644
+index 0000000..4be44b6
+--- /dev/null
++++ b/app/schwung_remote.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
++#ifndef SCHWUNG_REMOTE_H
++#define SCHWUNG_REMOTE_H
++
++#include "fm1.h"
++
++enum { SCHWUNG_TEXT_ROWS = 11, SCHWUNG_TEXT_BYTES = 25 };
++
++enum { SCHWUNG_FLAG_PLAYING = 1 };
++
++struct schwung_remote_view {
++    uint8_t transport, slot, mode, page, pages, muted, soloed, channel, flags;
++    int8_t octave;
++    char text[SCHWUNG_TEXT_ROWS][SCHWUNG_TEXT_BYTES];
++};
++
++unsigned schwung_remote_armed(void);
++void schwung_remote_arm(unsigned enable);
++int schwung_remote_receive(unsigned source, const uint8_t *message, size_t count);
++void schwung_remote_poll(void);
++void schwung_remote_event(unsigned kind, unsigned id, int value);
++void schwung_remote_panic(void);
++const struct schwung_remote_view *schwung_remote_view(void);
++
++#endif
+diff --git a/app/screen.c b/app/screen.c
+index ac17f94..0bfb4c5 100644
+--- a/app/screen.c
++++ b/app/screen.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
+ #include "instrument.h"
++#include "schwung_remote.h"
+ #include "fm_patch.h"
+ #include "version.h"
+ #include "fm1_engine_control.h"
+@@ -1638,8 +1639,70 @@ static __attribute__((noinline, cold, minsize)) void draw_page_body(const struct
+                            : "SELECT PAGE  HOME TRACKS";
+     hint_draw(hint);
+ }
++#ifndef FM1_OPEN_WEB
++static struct schwung_remote_view remote_frame;
++static unsigned remote_visible;
++
++static void draw_remote(void)
++{
++    if (paint_top < 24) {
++        char header[40] = "SCHWUNG      SLOT 1   USB";
++        header[18] = (char)('1' + remote_frame.slot);
++        if (remote_frame.transport == FM1_MIDI_BLE) memcpy(header + 22, "BLE", 3);
++        if (remote_frame.flags & SCHWUNG_FLAG_PLAYING) memcpy(header + 8, "PLAY", 4);
++        if (remote_frame.octave) {
++            memcpy(header + 25, "  OCT+0", 8);
++            header[30] = remote_frame.octave < 0 ? '-' : '+';
++            header[31] = (char)('0' + (remote_frame.octave < 0 ? -remote_frame.octave : remote_frame.octave));
++        }
++        if (!remote_frame.transport) strcpy(header + 13, "WAITING");
++        paint_fill(0, 0, 240, 24, PANEL);
++        text(8, 8, header, 1, ACCENT, PANEL);
++    }
++    if (!remote_frame.transport) {
++        text(8, 52, schwung_remote_armed() ? "SELECT SMK37 ON MOVE" : "CONTROLLER PAUSED", 1, TEXT, BACK);
++        text(8, 72, schwung_remote_armed() ? "SHIFT + BANK TO PAUSE" : "SHIFT + BANK TO RESUME", 1, DIM, BACK);
++        return;
++    }
++    text(8, 31, remote_frame.text[0], 1, TEXT, BACK);
++    text(8, 47, remote_frame.text[1], 1, DIM, BACK);
++    for (unsigned i = 2; i < SCHWUNG_TEXT_ROWS; ++i) {
++        unsigned cell = i > 2 ? i - 3 : 0;
++        unsigned y = i == 2 ? 66 : 90 + (cell / 2) * 33;
++        unsigned x = i == 2 ? 8 : 8 + (cell % 2) * 120;
++        const char *line = remote_frame.text[i];
++        char label[SCHWUNG_TEXT_BYTES];
++        const char *value = strchr(line, 31);
++        if (value) {
++            size_t len = (size_t)(value - line);
++            memcpy(label, line, len);
++            label[len] = 0;
++            line = label;
++        }
++        if (i > 2) {
++            size_t len = strlen(line);
++            if (len > 18) { memcpy(label, line, 18); label[18] = 0; line = label; }
++        }
++        text(x, y, line, 1, i == 2 ? ACCENT : TEXT, BACK);
++        if (value) text(i == 2 ? 116 : x, i == 2 ? y : y + 11, value + 1, 1, DIM, BACK);
++    }
++    char footer[36] = "PAGE ";
++    decimal(footer + 5, remote_frame.pages ? remote_frame.page + 1 : 0, 1);
++    strcat(footer, "/");
++    decimal(footer + strlen(footer), remote_frame.pages, 1);
++    if (!remote_frame.channel) strcat(footer, "   SET SLOT MIDI CHANNELS");
++    text(8, 228, footer, 1, DIM, BACK);
++}
++
++#endif
++
+ static void draw_page(const struct fm1_ble_status *ble)
+ {
++#ifndef FM1_OPEN_WEB
++    (void)ble;
++    paint_fill(0, 0, 240, 240, BACK);
++    draw_remote();
++#else
+     draw_page_body(ble);
+     if (shift_visible && !boot_active && (paint_rendering || cache->shortcut_cache != track)) {
+         cache->shortcut_cache = track;
+@@ -1662,6 +1725,7 @@ static void draw_page(const struct fm1_ble_status *ble)
+     cache->hold_cache = width;
+     erase(8, 27, 224, 2);
+     if (width) paint_fill(8, 27, width, 2, ACCENT);
++#endif
+ }
+ static void draw(const struct fm1_ble_status *ble)
+ {
+@@ -1830,6 +1894,14 @@ static void toggle_step(unsigned step)
+ void groove_screen_init(void)
+ {
+     smk37_controls_reset();
++#ifndef FM1_OPEN_WEB
++    memset(paint_left, FM1_SCREEN_WIDTH, sizeof paint_left);
++    memset(paint_right, 0, sizeof paint_right);
++    fm1_controls_init();
++    schwung_remote_arm(1);
++    fm1_screen_init();
++    saved_cache.shown_page = ~0U;
++#else
+     track = cursor = drum = writing = page = fm_group = op = 0;
+     music_page = subpage_return = project_return = rec_before_press = OVERVIEW;
+     rec_down = rec_used = 0;
+@@ -1892,6 +1964,7 @@ void groove_screen_init(void)
+     draw(&ble);
+     paint_flush();
+     frame_ms = fm1_millis();
++#endif
+ }
+ static void select_track(int delta)
+ {
+@@ -2668,6 +2741,35 @@ void groove_screen_control(void)
+ {
+     struct fm1_controls controls;
+     fm1_controls_read(&controls);
++#ifndef FM1_OPEN_WEB
++    {
++        unsigned active = schwung_remote_armed();
++        unsigned redraw = remote_visible != active || saved_cache.shown_page == ~0U;
++        const struct schwung_remote_view *next = schwung_remote_view();
++        remote_visible = active;
++        if (next) {
++            if (next->transport != remote_frame.transport) redraw = 1;
++            if (next->slot != remote_frame.slot || next->flags != remote_frame.flags ||
++                next->octave != remote_frame.octave) paint_mark(0, 0, 240, 24);
++            /* FM1 IDs 12, 0 and 1 are SEQ PLAY, OCTAVE- and OCTAVE+. */
++            if ((next->flags ^ remote_frame.flags) & SCHWUNG_FLAG_PLAYING)
++                fm1_led_set(12, next->flags & SCHWUNG_FLAG_PLAYING);
++            if (next->octave != remote_frame.octave) {
++                fm1_led_set(0, next->octave < 0);
++                fm1_led_set(1, next->octave > 0);
++            }
++            if (next->page != remote_frame.page || next->pages != remote_frame.pages ||
++                next->channel != remote_frame.channel) paint_mark(0, 224, 240, 16);
++            static const uint8_t y[SCHWUNG_TEXT_ROWS] = {31, 47, 66, 90, 90, 123, 123, 156, 156, 189, 189};
++            for (unsigned i = 0; i < SCHWUNG_TEXT_ROWS; ++i)
++                if (strcmp(next->text[i], remote_frame.text[i])) paint_mark(0, y[i], 240, 18);
++            remote_frame = *next;
++        }
++        if (redraw) paint_mark(0, 0, 240, 240);
++        saved_cache.shown_page = 0;
++        paint_flush();
++    }
++#else
+     if (shift_visible != smk37_shift()) {
+         shift_visible = smk37_shift();
+         saved_cache.shown_page = ~0U;
+@@ -2793,10 +2895,14 @@ void groove_screen_control(void)
+         draw(&ble);
+     }
+     paint_flush();
++#endif
+ }
+ 
+ void groove_screen_mmc(unsigned command)
+ {
++#ifndef FM1_OPEN_WEB
++    (void)command;
++#else
+     unsigned transport = command == 1 || command == 9 ? 0xfc :
+                          command == 2 || command == 3 || command == 6 ? 0xfb : 0;
+     if (!transport && command != 7) return;
+@@ -2804,6 +2910,7 @@ void groove_screen_mmc(unsigned command)
+     rec_down = 0;
+     groove_edit_record(writing, track, cursor);
+     if (transport) (void)post((uint8_t)transport, 0, 0, 1);
++#endif
+ }
+ unsigned smk37_screen_track(void) { return track; }
+ int smk37_screen_octave(void) { return octave; }
+diff --git a/app/smk37_controls.c b/app/smk37_controls.c
+index 31ca5d3..22b940e 100644
+--- a/app/smk37_controls.c
++++ b/app/smk37_controls.c
+@@ -2,6 +2,7 @@
+  * Physical controls shared by Pro, Elite, host tests and the workbench. */
+ #include "smk37_controls.h"
+ #include "instrument.h"
++#include "schwung_remote.h"
+ #include <string.h>
+ 
+ struct held_note { uint8_t note, channel; };
+@@ -9,6 +10,7 @@ struct held_note { uint8_t note, channel; };
+ static struct held_note held_notes[53];
+ static struct fm1_controls panel;
+ static uint32_t physical_buttons, shifted_buttons;
++static unsigned remote_shift, remote_chord;
+ static uint8_t bank, step_pads, pickup, fader_valid, master;
+ static uint8_t faders[4], targets[8], target_valid;
+ static uint32_t fader_feedback;
+@@ -73,6 +75,8 @@ void groove_midi_panel_track_reset(unsigned track)
+ 
+ void smk37_controls_panic(void)
+ {
++    if (schwung_remote_armed()) schwung_remote_panic();
++    remote_shift = remote_chord = 0;
+     const uint8_t reset=255;
+     (void)groove_midi_local(&reset,1);
+     groove_midi_panel_reset();
+@@ -86,6 +90,8 @@ void smk37_controls_panic(void)
+ 
+ void smk37_controls_reset(void)
+ {
++    schwung_remote_arm(0);
++    remote_shift = remote_chord = 0;
+     memset(&panel,0,sizeof panel);
+     /* Retain physical positions during a route edit; only a full reset changes
+      * them and clears panel navigation. New notes restore controller state. */
+@@ -185,6 +191,18 @@ static void fader(unsigned id,unsigned value)
+ 
+ void smk37_control_event(unsigned kind,unsigned id,int value)
+ {
++#ifndef FM1_OPEN_WEB
++    if (kind == SMK37_BUTTON && id == 0) remote_shift = !!value;
++    if (kind == SMK37_BUTTON && id == 1 && (remote_chord || (value && remote_shift))) {
++        if (!value) remote_chord = 0;
++        else if (!remote_chord) {
++            schwung_remote_arm(!schwung_remote_armed());
++            remote_chord = 1;
++        }
++        return;
++    }
++    if (schwung_remote_armed()) schwung_remote_event(kind, id, value);
++#else
+     if(kind==SMK37_KEY && id<37) {
+         if(!value)release(&held_notes[id]);
+         else {
+@@ -300,6 +318,7 @@ void smk37_control_event(unsigned kind,unsigned id,int value)
+             panel.buttons|=1U<<button;
+         }
+     }
++#endif
+ }
+ 
+ void smk37_controls_snapshot(struct fm1_controls *out)
+diff --git a/app/transfer.c b/app/transfer.c
+index 8c5534c..a0814ad 100644
+--- a/app/transfer.c
++++ b/app/transfer.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
+ #include "instrument.h"
++#include "schwung_remote.h"
+ #include "tuning_hook.h"
+ #include "fm_patch.h"
+ #include "fm1_engine_control.h"
+@@ -37,6 +38,7 @@ static void barrier(void)
+ }
+ void fm1_app_sysex(const uint8_t *m, size_t n)
+ {
++    if (schwung_remote_receive(fm1_midi_input_source(), m, n)) return;
+     if (!m || n < 6 || n > sizeof incoming.bytes || m[0] != 0xf0 || m[n - 1] != 0xf7 ||
+         incoming.length)
+         return;
+@@ -233,6 +235,7 @@ static int command(unsigned cmd, const uint8_t *data, unsigned n, uint8_t *out,
+ }
+ void groove_transfer_poll(void)
+ {
++    schwung_remote_poll();
+     uint32_t now = fm1_millis();
+     if (transfer && now - last_activity > 10000U)
+         transfer_cancel();
+diff --git a/app/version.h b/app/version.h
+index 73c048d..10979c5 100644
+--- a/app/version.h
++++ b/app/version.h
+@@ -2,8 +2,8 @@
+ #ifndef FM1_VERSION_H
+ #define FM1_VERSION_H
+ 
+-#define FM1_RELEASE_VERSION "V01"
+-#define FM1_UPDATE_PRODUCT_PRO "SMK-37 Pro_8000001"
+-#define FM1_UPDATE_PRODUCT_ELITE "SMK-37 Elite_8000001"
++#define FM1_RELEASE_VERSION "V03"
++#define FM1_UPDATE_PRODUCT_PRO "SMK-37 Pro_8000003"
++#define FM1_UPDATE_PRODUCT_ELITE "SMK-37 Elite_8000003"
+ 
+ #endif

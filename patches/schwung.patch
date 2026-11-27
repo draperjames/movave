@@ -1,0 +1,956 @@
+From 7626ea2bd4dffc32e3b628fee79d15ff59512033 Mon Sep 17 00:00:00 2001
+From: James Draper <draperjames@Jamess-MacBook-Pro-2.local>
+Date: Thu, 26 Nov 2026 21:46:35 -0500
+Subject: [PATCH] Add the SMK37 external control surface
+
+Includes uncommitted Beta 2 changes. Apply with git apply.
+---
+ docs/API.md                                     |  21 ++
+ src/host/smk37_claim.h                          |  25 ++
+ src/schwung_shim.c                              |  14 +-
+ src/shadow/shadow_ui.c                          |   2 +-
+ src/shadow/shadow_ui.js                         | 118 +++++++-
+ src/shadow/shadow_ui_global_grid.mjs            |   2 +-
+ src/shared/help_content.json                    |  11 +-
+ src/shared/layout_custom.mjs                    |   1 +
+ src/shared/smk37_protocol.mjs                   |  39 +++
+ src/shared/smk37_surface.mjs                    | 380 ++++++++++++++++++++++++
+ src/shared/surface_core.mjs                     |   1 +
+ tests/host/test_control_host.sh                 |   2 +-
+ tests/host/test_e16_lifecycle.sh                |   2 +-
+ tests/host/test_e16_wiring.sh                   |   4 +-
+ tests/host/test_smk37_surface.sh                |  54 ++++
+ tests/host/test_surface_layouts.sh              |   4 +-
+ tests/host/test_surfaces_settings_visibility.sh |   2 +-
+ 17 files changed, 658 insertions(+), 24 deletions(-)
+
+diff --git a/docs/API.md b/docs/API.md
+index 898c9ef..53675e9 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -730,3 +730,24 @@ const BrightRed = 1;    // 0x01
+ ```
+ 
+ See `src/shared/constants.mjs` for the full RGB color palette (0-127).
++
++## SMK37 external surface
++
++Select **Global Settings → Surfaces → Surface → SMK37** to enable the
++controller firmware's semantic display and controls. Follow Focus and the
++per-set Custom layout use the same settings and parameter metadata as the
++other external surfaces. The keyboard sends standard MIDI for performance.
++Assign distinct receive channels to the four slots so each can be addressed
++individually.
++
++The surface owns a private development SysEx family on USB-A cable 2.
++The shim publishes these frames to the shadow UI and removes them from the
++normal chain path. Frame size is limited to twelve USB-MIDI packets. A
++single-jack USB-MIDI device or adapter is required for this path. See
++[SysEx on Schwung](SYSEX.md) for the cable-2 constraints.
++
++The keyboard's SEQ PLAY and SEQ REC buttons press Move's own Play and
++Record buttons: the shadow UI injects a cable-0 CC 85 or CC 86 press and
++release with `move_midi_inject_to_move`, as the shim does for track taps.
++The play state shown on the keyboard comes from `host_get_move_info()`.
++Overtake modules that filter cable 0 also block these presses.
+diff --git a/src/host/smk37_claim.h b/src/host/smk37_claim.h
+new file mode 100644
+index 0000000..79d733a
+--- /dev/null
++++ b/src/host/smk37_claim.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef SCHWUNG_SMK37_CLAIM_H
++#define SCHWUNG_SMK37_CLAIM_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Only the private SysEx stream is consumed. MIDI performance remains on
++ * Schwung's normal external MIDI path, including modulation and sustain. */
++static inline bool smk37_claim(bool *owned, uint8_t cin, uint8_t status,
++                             uint8_t d1, uint8_t d2)
++{
++    if (status >= 0xf8) return false;
++    if (cin < 4 || cin > 7) {
++        *owned = false;
++        return false;
++    }
++    if (status == 0xf0) {
++        *owned = cin == 4 && d1 == 0x7d && d2 == 0x53;
++    }
++    bool claim = *owned;
++    if (cin > 4) *owned = false;
++    return claim;
++}
++#endif
+diff --git a/src/schwung_shim.c b/src/schwung_shim.c
+index 2a6db2a..6cd1fb9 100644
+--- a/src/schwung_shim.c
++++ b/src/schwung_shim.c
+@@ -43,6 +43,7 @@
+ #include "host/speaker_eq.h"
+ #include "host/display_pull.h"
+ #include "host/e16_claim.h"
++#include "host/smk37_claim.h"
+ #include "host/cc_claim.h"
+ #include "host/surface_live_shm.h"
+ #include "host/audio_live_shm.h"
+@@ -9060,8 +9061,19 @@ static void shim_post_transfer(void *ctx, uint8_t *shadow, const uint8_t *hw, in
+          * the events this walk had already taken. Splitting them is a surface
+          * whose screen works and whose encoders do nothing.
+          */
++        if (cable == 0x02) {
++            static bool smk37_sysex_owned;
++            if (overtake_mode || !shadow_control || shadow_control->external_surface != 3) {
++                smk37_sysex_owned = false;
++            } else if (smk37_claim(&smk37_sysex_owned, cin, hw_midi[j + 1],
++                                   hw_midi[j + 2], hw_midi[j + 3])) {
++                shadow_ui_midi_publish(hw_midi[j], hw_midi[j + 1], hw_midi[j + 2], hw_midi[j + 3]);
++                midi_in_swallow(sh_midi, hw_midi, j);
++                continue;
++            }
++        }
+         if (!overtake_mode && cable == 0x02 && shadow_control &&
+-            shadow_control->external_surface) {
++            shadow_control->external_surface == 1) {
+             uint8_t st = hw_midi[j + 1];
+             uint8_t e_d1 = hw_midi[j + 2];
+             uint8_t e_d2 = hw_midi[j + 3];
+diff --git a/src/shadow/shadow_ui.c b/src/shadow/shadow_ui.c
+index cc14c05..81690f8 100644
+--- a/src/shadow/shadow_ui.c
++++ b/src/shadow/shadow_ui.c
+@@ -3300,7 +3300,7 @@ static JSValue js_host_external_surface(JSContext *ctx, JSValueConst this_val,
+     if (argc < 1 || !shadow_control) return JS_FALSE;
+     int val = 0;
+     JS_ToInt32(ctx, &val, argv[0]);
+-    val = val ? 1 : 0;
++    val = val == 3 ? 3 : (val ? 1 : 0);
+     if (shadow_control->external_surface == (uint8_t)val) return JS_TRUE;
+     shadow_control->external_surface = (uint8_t)val;
+     shadow_ui_log_line(val ? "shadow_ui: external_surface ON"
+diff --git a/src/shadow/shadow_ui.js b/src/shadow/shadow_ui.js
+index 7c2eddf..1e260d0 100644
+--- a/src/shadow/shadow_ui.js
++++ b/src/shadow/shadow_ui.js
+@@ -164,6 +164,7 @@ import { createSurface as createE16Surface, E16_PULSES_PER_DETENT, E16_ACCEL }
+ import { createEc4Surface, DEFAULT_SETUP as EC4_DEFAULT_SETUP,
+          DEFAULT_PULSES_PER_DETENT as EC4_DEFAULT_PULSES }
+     from '/data/UserData/schwung/shared/ec4_surface.mjs';
++import { createSmk37Surface } from '/data/UserData/schwung/shared/smk37_surface.mjs';
+ import { createController as createPageController }
+     from '/data/UserData/schwung/shared/param_pages/page_controller.mjs';
+ import {
+@@ -12259,7 +12260,7 @@ let externalSurfaceFollow = 0;
+  * so a change needs no restart.
+  */
+ const SURFACE_NAVS = ["map", "knobs", "custom"];
+-const externalSurfaceNav = { 1: "map", 2: "knobs" };
++const externalSurfaceNav = { 1: "map", 2: "knobs", 3: "knobs" };
+ function surfaceNavIndex() {
+     const nav = externalSurfaceNav[externalSurfaceMode] || externalSurfaceNav[1];
+     return Math.max(0, SURFACE_NAVS.indexOf(nav));
+@@ -13199,6 +13200,102 @@ const ec4Surface = createEc4Surface({
+     mixer: surfaceMixerIo,
+ });
+ 
++const smk37Surface = createSmk37Surface({
++    now: () => Date.now(),
++    send: (packets) => typeof move_midi_external_send === "function" && move_midi_external_send(packets),
++    chainOf: e16ChainShape,
++    followFocusOf: e16FollowFocus,
++    setId: () => activeSlotStateDir,
++    navigationOf: () => externalSurfaceNav[3],
++    controls: () => controlHost.controls(),
++    targets: controlHost.targets,
++    makeController: (focus) => createPageController({
++        getParam: (key) => surfaceGetParam(focus.slot, key),
++        setParam: (key, value) => surfaceSetParam(focus.slot, key, value),
++    }),
++    mixer: surfaceMixerIo,
++    channelOf: (slot) => {
++        /* Existing external MIDI routing owns the performance path. A slot
++         * listening to All or a shared channel cannot be targeted alone. */
++        const channels = Array.from({ length: 4 }, (_, i) => {
++            const val = getSlotParam(i, "slot:receive_channel");
++            return val == null || val === "" ? -1 : Number(val);
++        });
++        const channel = channels[slot];
++        return channel >= 1 && channel <= 16 && !channels.includes(-1) &&
++            !channels.includes(0) && channels.filter((c) => c === channel).length === 1 ? channel : 0;
++    },
++    /* A cable-0 tap reads as Move's own Play or Record button, as the shim
++     * does for track selection. The state comes back through move_info. */
++    transport: (which) => {
++        if (typeof move_midi_inject_to_move !== "function") return false;
++        const cc = which === "record" ? 86 : 85;
++        return move_midi_inject_to_move([0x0B, 0xB0, cc, 127, 0x0B, 0xB0, cc, 0]) !== false;
++    },
++    playing: () => {
++        const info = typeof host_get_move_info === "function" ? host_get_move_info() : null;
++        return !!(info && info.valid && info.playing === 1);
++    },
++    onLoss: (channels) => {
++        if (typeof shadow_send_midi_to_dsp !== "function") return;
++        for (const ch of channels) {
++            shadow_send_midi_to_dsp([0xb0 | (ch - 1), 64, 0]);
++            shadow_send_midi_to_dsp([0xb0 | (ch - 1), 123, 0]);
++        }
++    },
++    info: (slot, component) => ({
++        name: getSlotParam(slot, component + ":name"),
++        preset: getSlotParam(slot, component + ":preset_name") ||
++                getUserPresetRecord(slot, component)?.name || "",
++    }),
++    browserComponents: (slot) => slotChainComponents(slot)
++        .filter((item) => item.kind === "synth" || item.kind === "module" || item.kind === "add")
++        .map((item) => ({ component: item.key === "midiFx" ? "midi_fx1" : item.key })),
++    browserLabel: (slot, component) => {
++        const key = component === "midi_fx1" ? "midiFx" : component;
++        return slotChainComponents(slot).find((item) => item.key === key)?.label;
++    },
++    catalog: (slot, component, presets) => {
++        const pickerKey = component === "midi_fx1" ? "midiFx" : component;
++        const position = slotChainComponents(slot).find((item) => item.key === pickerKey);
++        if (!position) return [];
++        if (!presets) return scanModulesForType(position.kind === "add"
++            ? chainEditorKeyAt(position.section, 0) : pickerKey)
++            .filter((item) => item.id && item.id !== "__get_more__");
++        if (position.kind === "add") return [];
++        const raw = surfaceGetParam(slot, component + ":ui_hierarchy");
++        let contract;
++        try { contract = raw ? JSON.parse(raw) : null; } catch (e) { contract = null; }
++        const level = Object.values(contract?.levels || {})
++            .find((entry) => entry && entry.count_param && entry.list_param);
++        const countKey = level?.count_param || "preset_count";
++        const indexKey = level?.list_param || "preset";
++        const count = parseInt(getSlotParam(slot, component + ":" + countKey), 10) || 0;
++        const current = parseInt(getSlotParam(slot, component + ":" + indexKey), 10);
++        const currentName = getSlotParam(slot, component + ":" + (level?.name_param || "preset_name"));
++        return Array.from({ length: Math.max(0, Math.min(count, 16384)) }, (_, index) => ({
++            index, indexKey, name: index === current && currentName ? currentName : "Preset " + (index + 1),
++        }));
++    },
++    choose: (slot, component, item) => {
++        if (item.indexKey) {
++            return surfaceSetParam(slot, component + ":" + item.indexKey, String(item.index))
++                ? "Preset requested" : "Preset rejected";
++        }
++        let pickerKey = component === "midi_fx1" ? "midiFx" : component;
++        const position = slotChainComponents(slot).find((item) => item.key === pickerKey);
++        if (!position) return "Position unavailable";
++        const target = slotChainTarget(slot);
++        if (position.kind === "add") {
++            const index = beginChainInsertFromAddBox(target, position);
++            if (index < 0) return "Position unavailable";
++            pickerKey = slotChainComponents(slot)[index].key;
++        }
++        applyChainComponentPick(slot, pickerKey, item.id, pendingChainInsertFor(target, pickerKey));
++        return "Load requested";
++    },
++});
++
+ /*
+  * EC4 SETUP (Global Settings -> Surfaces -> EC4 Setup): put Schwung's setup onto
+  * an EC4 plugged into Move, with no computer. The steps and the transfer are
+@@ -13297,7 +13394,7 @@ function drawEc4Setup() {
+ 
+ 
+ /*
+- * EVERY SURFACE, indexed by Ext Surface - 1 (1 = OXI E16, 2 = Faderfox EC4).
++ * EVERY SURFACE, indexed by the Surface setting minus one.
+  * One device at a time -- both read the same claimed CCs (e16_claim.h) -- but
+  * every surface is fed and ticked: a disabled one gates itself, and still owes
+  * its goodbye (the E16's EXIT, the EC4's names) after being switched off.
+@@ -13305,7 +13402,7 @@ function drawEc4Setup() {
+  * early callers (setSlotParam during init) must not trip their TDZ.
+  */
+ function externalSurfaces() {
+-    return [e16Surface, ec4Surface];
++    return [e16Surface, ec4Surface, smk37Surface];
+ }
+ 
+ function setExternalSurfaceFollow(v) {
+@@ -13344,9 +13441,8 @@ function e16FollowFocus() {
+ }
+ 
+ function setExternalSurfaceMode(v) {
+-    /* 1 = OXI E16, 2 = Faderfox EC4. One device at a time: both are read
+-     * from the same claimed CCs (src/host/e16_claim.h). */
+-    const mode = (v === 1 || v === 2) ? v : 0;
++    /* 1 = OXI E16, 2 = Faderfox EC4, 3 = SMK37. One surface at a time. */
++    const mode = (v === 1 || v === 2 || v === 3) ? v : 0;
+     if (mode === externalSurfaceMode) return;
+     externalSurfaceMode = mode;
+     /* EXIT is sent from here, once, or the device is left blank with the
+@@ -13365,7 +13461,7 @@ function saveExternalSurfaceConfig() {
+         } catch (e) {}
+         config.external_surface = externalSurfaceMode;
+         config.external_surface_follow = externalSurfaceFollow;
+-        config.external_surface_nav = { e16: externalSurfaceNav[1], ec4: externalSurfaceNav[2] };
++        config.external_surface_nav = { e16: externalSurfaceNav[1], ec4: externalSurfaceNav[2], smk37: externalSurfaceNav[3] };
+         host_write_file(configPath, JSON.stringify(config, null, 2));
+     } catch (e) {}
+ }
+@@ -13385,12 +13481,12 @@ function loadExternalSurfaceConfig() {
+         if (nav && typeof nav === "object") {
+             if (SURFACE_NAVS.includes(nav.e16)) externalSurfaceNav[1] = nav.e16;
+             if (SURFACE_NAVS.includes(nav.ec4)) externalSurfaceNav[2] = nav.ec4;
++            if (SURFACE_NAVS.includes(nav.smk37)) externalSurfaceNav[3] = nav.smk37;
+         }
+     } catch (e) {}
+ }
+ 
+-/* Called every frame. Cheap by construction: while the surface is off and
+- * nothing is owed, this is two comparisons. */
++/* Called every frame. Disabled surfaces tick only to drain an owed exit. */
+ function externalSurfaceTick() {
+     /* The per-set control document: loaded on a set change, and re-read when
+      * another writer (the web editor) changed it. Only while a surface is on. */
+@@ -22594,7 +22690,7 @@ let scenesPadsOwned = false;
+  * and returns early when unchanged, so a per-tick restate is a byte compare. */
+ function reconcileExternalSurface() {
+     if (typeof host_external_surface !== "function") return;
+-    host_external_surface(externalSurfaceMode ? 1 : 0);
++    host_external_surface(externalSurfaceMode === 3 ? 3 : (externalSurfaceMode ? 1 : 0));
+ }
+ 
+ /*
+@@ -31818,7 +31914,7 @@ globalThis.onMidiMessageExternal = function(data) {
+     /* The CC map, never for a message the active surface claims (its own
+      * encoders: CC 1-16 on channel 1 -- e16_claim.h, the EC4 uses the same). */
+     if (data && data.length >= 3 && (data[0] & 0xF0) === 0xB0) {
+-        const claimed = externalSurfaceMode !== 0 && (data[0] & 0x0F) === 0 && data[1] >= 1 && data[1] <= 16;
++        const claimed = (externalSurfaceMode === 1 || externalSurfaceMode === 2) && (data[0] & 0x0F) === 0 && data[1] >= 1 && data[1] <= 16;
+         try { ccMap.feed(data[0], data[1], data[2], claimed); } catch (e) {}
+     }
+     if (dispatchCanvasMidi(data, "external")) {
+diff --git a/src/shadow/shadow_ui_global_grid.mjs b/src/shadow/shadow_ui_global_grid.mjs
+index 49e892b..4afb6df 100644
+--- a/src/shadow/shadow_ui_global_grid.mjs
++++ b/src/shadow/shadow_ui_global_grid.mjs
+@@ -660,7 +660,7 @@ export const SURFACES_PARAMS = [
+     /* "Surface", not "Ext Surface": the row lives on the Surfaces page, so
+      * "Ext" said nothing -- and it cost the 2px "CC Only" needs. */
+     { key: "external_surface", name: "Surface", type: "enum",
+-      options: ["CC Only", "E16", "EC4"], short_options: ["CC", "E16", "EC4"], default: 0 },
++      options: ["CC Only", "E16", "EC4", "SMK37"], short_options: ["CC", "E16", "EC4", "SMK"], default: 0 },
+     /*
+      * Does the surface mirror Move's screen, or hold its own focus?
+      *
+diff --git a/src/shared/help_content.json b/src/shared/help_content.json
+index bc6277c..8ba87b5 100644
+--- a/src/shared/help_content.json
++++ b/src/shared/help_content.json
+@@ -663,8 +663,8 @@
+         {
+           "title": "Control Surfaces",
+           "lines": [
+-            "An OXI E16 or a",
+-            "Faderfox EC4 on",
++            "An OXI E16, EC4 or",
++            "SMK37 controller on",
+             "Move's USB-A port",
+             "can be a surface:",
+             "its knobs edit what",
+@@ -675,7 +675,12 @@
+             " CC Only: no surface;",
+             "  any controller",
+             "  works via CC Map",
+-            " E16 or EC4",
++            " E16, EC4 or SMK37",
++            "",
++            "On the SMK37, hold",
++            "Shift and press",
++            "Fader Bank. Repeat",
++            "to pause or resume.",
+             "",
+             "On the E16, turn off",
+             "USB Multi Port:",
+diff --git a/src/shared/layout_custom.mjs b/src/shared/layout_custom.mjs
+index ef703fe..c5560df 100644
+--- a/src/shared/layout_custom.mjs
++++ b/src/shared/layout_custom.mjs
+@@ -414,6 +414,7 @@ export function createCustomLayout(ctx) {
+         usesBinding: false,
+         get mixerOn() { return !!(mixer && mixerOn); },
+         get pageIndex() { return pageIndex; },
++        setPage(index, t) { return goPage(index, t, true); },
+         get armed() { return armed ? { page: armed.page, knob: armed.knob } : null; },
+ 
+         handle(ev, t) {
+diff --git a/src/shared/smk37_protocol.mjs b/src/shared/smk37_protocol.mjs
+new file mode 100644
+index 0000000..04d87cb
+--- /dev/null
++++ b/src/shared/smk37_protocol.mjs
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: MIT */
++import { ATOMIC_MAX_PACKETS } from "./surface_core.mjs";
++
++const PREFIX = [0x7d, 0x53, 0x4d];
++export const SMK_VERSION = 1;
++export const SMK_MAX_MESSAGE = ATOMIC_MAX_PACKETS * 3;
++export const SMK_MAX_PAYLOAD = SMK_MAX_MESSAGE - 10;
++export const SMK_OP = Object.freeze({ PROBE: 1, EXIT: 2, STATE: 3, TEXT: 4,
++    HELLO: 65, TURN: 66, FADER: 67, ACTION: 68 });
++export const SMK_ACTION = Object.freeze({ SLOT: 0, PAGE: 1, COMPONENT: 2, MODE: 3,
++    SELECT: 4, MUTE: 5, SOLO: 6, SHIFT: 7, TRANSPORT: 8 });
++export const SMK_TRANSPORT = Object.freeze({ PLAY: 0, RECORD: 1 });
++export const SMK_FLAG = Object.freeze({ PLAYING: 1 });
++export const SMK_MODE = Object.freeze({ INSTRUMENT: 0, MIXER: 1, BROWSER: 2, DRUM: 3 });
++
++export function smkMessage(op, session, payload = []) {
++    const body = [...PREFIX, SMK_VERSION, op, session & 127, (session >> 7) & 127, ...payload];
++    if (payload.length > SMK_MAX_PAYLOAD || body.some((b) => !Number.isInteger(b) || b < 0 || b > 127)) {
++        throw new RangeError("Invalid SMK37 message");
++    }
++    const sum = body.reduce((a, b) => a + b, 0);
++    return [0xf0, ...body, -sum & 127, 0xf7];
++}
++
++export function parseSmkBody(body) {
++    if (body.length < 8 || body.length > SMK_MAX_MESSAGE - 2 ||
++        !PREFIX.every((b, i) => body[i] === b) ||
++        body.some((b) => !Number.isInteger(b) || b < 0 || b > 127) ||
++        (body.reduce((sum, b) => sum + b, 0) & 127)) return null;
++    return {
++        version: body[3], op: body[4], session: body[5] | (body[6] << 7),
++        payload: body.slice(7, -1),
++    };
++}
++
++export function smkAscii(s, limit = SMK_MAX_PAYLOAD - 2) {
++    return Array.from(String(s).normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
++        .replace(/[^ -~]/g, "?").slice(0, limit), (c) => c.charCodeAt(0));
++}
+diff --git a/src/shared/smk37_surface.mjs b/src/shared/smk37_surface.mjs
+new file mode 100644
+index 0000000..7ab2188
+--- /dev/null
++++ b/src/shared/smk37_surface.mjs
+@@ -0,0 +1,380 @@
++/* SPDX-License-Identifier: MIT */
++import { createBinding, createFocus, createKnobFeel, createPresence, createSysexAssembler } from "./surface_core.mjs";
++import { packetize } from "./e16_protocol.mjs";
++import { applyClick, applyTurn } from "./e16_view.mjs";
++import { createMixer, VOLUME_MAX } from "./e16_mixer.mjs";
++import { createCustomLayout } from "./layout_custom.mjs";
++import { formatParamValue } from "./param_format.mjs";
++import { SMK_ACTION as A, SMK_FLAG, SMK_MODE as M, SMK_OP as O, SMK_TRANSPORT, SMK_VERSION,
++    SMK_MAX_MESSAGE, parseSmkBody, smkAscii, smkMessage } from "./smk37_protocol.mjs";
++
++const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
++const mod = (n, size) => ((n % size) + size) % size;
++const baseModes = ["Instrument", "Mixer", "Browser", "Drums"];
++const RESEND_MS = 2000;
++
++export function createSmk37Surface(io) {
++    const { now, send, makeController, chainOf, followFocusOf } = io;
++    const focus = createFocus({ chainOf, followFocusOf });
++    const binding = createBinding({ makeController, focus });
++    const mixer = createMixer(io.mixer);
++    const custom = io.targets && createCustomLayout({
++        now, targets: io.targets, chainOf, controls: io.controls, feel: createKnobFeel(),
++    });
++    const customActive = () => custom && io.navigationOf?.() === "custom" &&
++        (mode === M.INSTRUMENT || mode === M.DRUM);
++    const emit = (op, payload) => send(packetize(smkMessage(op, session, payload))) !== false;
++    let session = 0;
++    let transport = 0;
++    let mode = M.INSTRUMENT;
++    let shift = false;
++    let revision = 0;
++    let lastState = "";
++    let lastScope = null;
++    let lastModule = null;
++    let sent = [];
++    let refreshAt = -Infinity;
++    let nextText = 0;
++    let focusInfo = { name: "", preset: "" };
++    let infoAt = -Infinity;
++    let mixRead = 0;
++    let faderPositions = [null, null, null, null];
++    let pickup = [false, false, false, false];
++    let faderTargets = [null, null, null, null];
++    let catalog = [];
++    let cursor = 0;
++    let browserScope = null;
++    let enumPicker = null;
++    let notice = "";
++    let noticeUntil = 0;
++    let restoreAt = 0;
++    let wasPresent = false;
++    let channelsUsed = new Set();
++    let channel = 0;
++    let channelAt = -Infinity;
++    let playing = false;
++    let playingAt = -Infinity;
++    let lastFragment = -Infinity;
++    let assembler;
++
++    function isHello(body) {
++        const msg = parseSmkBody(body);
++        if (!msg || msg.version !== SMK_VERSION || msg.session !== session || msg.op !== O.HELLO ||
++            msg.payload.length !== 3) return false;
++        const [model, port] = msg.payload;
++        return (model === 1 || model === 2) && (port === 1 || port === 2);
++    }
++
++    const presence = createPresence({
++        probeMs: 600, keepaliveMs: 800, lossMs: 2600, packetize,
++        probeMsg: () => smkMessage(O.PROBE, session),
++        exitMsg: () => smkMessage(O.EXIT, session),
++        isReply: isHello,
++    });
++
++    function resetPresentation() {
++        lastState = "";
++        binding.invalidate();
++        custom?.reload();
++        browserScope = null;
++        enumPicker = null;
++        sent = [];
++        nextText = 0;
++        refreshAt = -Infinity;
++        infoAt = -Infinity;
++        channelAt = -Infinity;
++        playingAt = -Infinity;
++        faderPositions = [null, null, null, null];
++        pickup = [false, false, false, false];
++    }
++
++    function jumpComponent(delta) {
++        const components = mode === M.BROWSER && io.browserComponents
++            ? io.browserComponents(focus.slot) : focus.components();
++        if (!components.length || focus.follow) return;
++        const idx = components.findIndex((item) => item.component === focus.component);
++        focus.set(focus.slot, components[mod(idx + delta, components.length)].component);
++    }
++
++    function fader(i, raw) {
++        const vol = mixer.tracks[i].vol;
++        const prev = faderPositions[i];
++        faderPositions[i] = raw;
++        if (vol === null) return;
++        const target = Math.round(clamp(vol / VOLUME_MAX, 0, 1) * 127);
++        if (target !== faderTargets[i]) pickup[i] = false;
++        faderTargets[i] = target;
++        if (Math.abs(raw - target) <= 1 || (prev !== null && (prev - target) * (raw - target) <= 0)) {
++            pickup[i] = true;
++        }
++        if (prev !== null && prev !== raw && pickup[i] &&
++            io.mixer.setSlot(i, "slot:volume", (raw * VOLUME_MAX / 127).toFixed(4)) !== false) {
++            faderTargets[i] = raw;
++            mixer.tracks[i].vol = raw * VOLUME_MAX / 127;
++        }
++    }
++
++    function loadCatalog() {
++        const scope = [focus.slot, focus.component, shift].join("/");
++        if (scope === browserScope) return;
++        browserScope = scope;
++        catalog = io.catalog?.(focus.slot, focus.component, shift) || [];
++        cursor = 0;
++    }
++
++    function movePage(amount) {
++        enumPicker = null;
++        if (customActive()) { custom.setPage(custom.pageIndex + amount, now()); return; }
++        const pages = binding.knobPages();
++        focus.setPage(clamp(focus.pageIndex + amount, 0, Math.max(0, pages.length - 1)));
++    }
++
++    function turn(i, delta) {
++        if (enumPicker) { enumPicker.index = mod(enumPicker.index + delta, enumPicker.options.length); return; }
++        if (mode === M.MIXER) mixer.turn(i + (shift && i >= 4 ? 4 : 0), delta, shift && i < 4);
++        else if (mode === M.BROWSER) {
++            loadCatalog();
++            if (catalog.length) cursor = mod(cursor + delta, catalog.length);
++        } else if (customActive()) custom.handle({ type: "turn", enc: i, ticks: delta }, now());
++        else {
++            binding.sync(1);
++            applyTurn(binding.pageView(focus.pageIndex), binding.controller, i, delta, now());
++        }
++    }
++
++    function action(key, value) {
++        if (key === A.SHIFT && value <= 1) shift = !!value;
++        /* Move owns its transport. The surface presses its buttons. */
++        if (key === A.TRANSPORT && value <= SMK_TRANSPORT.RECORD) {
++            io.transport?.(value === SMK_TRANSPORT.RECORD ? "record" : "play");
++            playingAt = now() + 60;
++        }
++        if (key === A.SLOT && value < 4 && !focus.follow) { enumPicker = null; focus.enterSlot(value); }
++        if (key === A.PAGE && value <= 1) movePage(value ? 1 : -1);
++        if (key === A.COMPONENT && value <= 1) { enumPicker = null; jumpComponent(value ? 1 : -1); }
++        if (key === A.MODE && value < baseModes.length) {
++            if (mode !== value) browserScope = null;
++            if (mode === M.BROWSER && value !== M.BROWSER &&
++                !focus.components().some((item) => item.component === focus.component)) {
++                focus.set(focus.slot, "synth");
++            }
++            mode = value;
++            enumPicker = null;
++            notice = "";
++        }
++        if ((key === A.MUTE || key === A.SOLO) && value < 4 && mode === M.MIXER) {
++            const track = mixer.tracks[value];
++            if ((key === A.MUTE ? track.muted : track.soloed) !== null) mixer.push(value, key === A.SOLO);
++        }
++        if (key !== A.SELECT || value >= 8) return;
++        if (enumPicker) {
++            binding.controller?.commitEnum?.(enumPicker.key, enumPicker.index);
++            enumPicker = null;
++            return;
++        }
++        if (mode === M.BROWSER) {
++            loadCatalog();
++            if (!catalog.length) return;
++            notice = io.choose?.(focus.slot, focus.component, catalog[cursor]) || "Unavailable";
++            noticeUntil = now() + 2200;
++            restoreAt = now() + 300;
++        } else if (customActive()) {
++            const t = now();
++            custom.handle({ type: "push", enc: value }, t);
++            custom.handle({ type: "release", enc: value }, t);
++        } else if (mode !== M.MIXER) {
++            binding.sync(1);
++            const ctl = binding.controller;
++            applyClick(binding.pageView(focus.pageIndex), ctl, value);
++            /* Apply the controller's enum picker locally on the SMK37.
++             * Opaque editors remain available on the Move screen. */
++            const request = ctl?.takePending?.();
++            if (request?.options?.length) {
++                enumPicker = { key: request.key, options: request.options, index: request.index };
++            } else if (request) {
++                notice = "Open on Move";
++                noticeUntil = now() + 1800;
++            }
++        }
++    }
++
++    function onBody(body) {
++        if (!presence.enabled) return;
++        const msg = parseSmkBody(body);
++        if (!msg || msg.version !== SMK_VERSION || msg.session !== session) return;
++        if (presence.onSysex(body, now())) {
++            if (!wasPresent || transport !== msg.payload[1]) {
++                transport = msg.payload[1];
++                shift = false;
++                resetPresentation();
++            }
++            wasPresent = true;
++            return;
++        }
++        if (!presence.present || msg.payload.length !== 2) return;
++        const [a, b] = msg.payload;
++        if (msg.op === O.TURN && a < 8 && b !== 64) turn(a, b - 64);
++        if (msg.op === O.FADER && a < 4) fader(a, b);
++        if (msg.op === O.ACTION) action(a, b);
++    }
++
++    function textCells(view, t) {
++        const rows = [focusInfo.name || lastModule || "Empty slot", focusInfo.preset,
++            baseModes[mode], ...Array(8).fill("")];
++        if (mode === M.BROWSER) {
++            loadCatalog();
++            rows[2] = [shift ? "Presets" : "Modules", io.browserLabel?.(focus.slot, focus.component) || ""];
++            rows[3] = catalog[cursor]?.name || "Unavailable";
++            rows[4] = catalog.length ? (cursor + 1) + "/" + catalog.length : "";
++        } else if (mode === M.MIXER) {
++            for (let i = 0; i < 8; i++) {
++                const c = mixer.cell(i + (shift && i >= 4 ? 4 : 0));
++                rows[3 + i] = c ? [c.label, c.value] : "";
++            }
++        } else {
++            rows[2] = customActive()
++                ? ["Custom", view.headers[0]?.name || "No pages"]
++                : [baseModes[mode], binding.pageName(focus.pageIndex) ||
++                    (!lastModule ? "" : binding.controls() === "loading" ? "Loading" : "No parameters")];
++            for (let i = 0; i < 8; i++) {
++                const c = view.cells[i];
++                rows[3 + i] = c ? [c.label, c.value == null ? "" : formatParamValue(c.value, c.meta)] : "";
++            }
++        }
++        if (enumPicker) {
++            rows[2] = "Choose value";
++            rows[3] = enumPicker.options[enumPicker.index] || "";
++            rows[4] = (enumPicker.index + 1) + "/" + enumPicker.options.length;
++            rows.fill("", 5);
++        } else if (notice && t < noticeUntil) rows[2] = notice;
++        return rows.map((row) => Array.isArray(row)
++            ? [...smkAscii(row[0] ?? "", 11), 31, ...smkAscii(row[1] ?? "", 12)]
++            : smkAscii(row ?? ""));
++    }
++
++    function tick() {
++        const t = now();
++        presence.tick(t, send);
++        if (!presence.present) {
++            if (wasPresent) {
++                wasPresent = false;
++                io.onLoss?.(channelsUsed);
++                channelsUsed = new Set();
++                resetPresentation();
++            }
++            return;
++        }
++        focus.poll();
++        const chain = chainOf();
++        const sl = chain.slots[focus.slot] || {};
++        const c = focus.component;
++        const id = c === "synth" ? sl.synth : c.startsWith("midi_fx")
++            ? sl.midiFx?.[Number(c.slice(7)) - 1] : sl.fx?.[Number(c.slice(2)) - 1];
++        const nextModule = id || "";
++        const scope = [io.setId?.(), focus.slot, c, nextModule].join("/");
++        if (scope !== lastScope || (restoreAt && t >= restoreAt)) {
++            lastScope = scope;
++            lastModule = nextModule;
++            restoreAt = 0;
++            binding.invalidate();
++            custom?.reload();
++            browserScope = null;
++            enumPicker = null;
++            focusInfo = { name: "", preset: "" };
++            infoAt = -Infinity;
++            channelAt = -Infinity;
++        }
++        let pages, page, view;
++        if (customActive()) {
++            custom.tick(t);
++            view = custom.view();
++            pages = view.pageCount;
++            page = view.pageIndex;
++        } else {
++            binding.sync(1);
++            binding.tick();
++            pages = binding.knobPages().length;
++            if (pages && focus.pageIndex >= pages) focus.setPage(pages - 1);
++            page = focus.pageIndex;
++            view = binding.pageView(page);
++        }
++        if (t >= mixRead) { mixer.refreshNext(); mixRead = t + 32; }
++        if (t >= infoAt) {
++            focusInfo = nextModule ? io.info?.(focus.slot, c) || {} : {};
++            infoAt = t + 700;
++        }
++        if (t >= channelAt) {
++            channel = io.channelOf?.(focus.slot) || 0;
++            if (channel) channelsUsed.add(channel);
++            channelAt = t + 650;
++        }
++        if (t >= playingAt) {
++            playing = !!io.playing?.();
++            playingAt = t + 100;
++        }
++        const mask = (key) => mixer.tracks.reduce((m, tr, i) => m | ((tr[key] === true ? 1 : 0) << i), 0);
++        const state = [focus.slot, mode, Math.min(page, 127), Math.min(pages, 127),
++            transport, mask("muted"), mask("soloed"), channel, playing ? SMK_FLAG.PLAYING : 0];
++        const context = [lastScope, ...state.slice(0, 5), shift, !!customActive(), !!enumPicker].join("/");
++        if (context !== lastState) {
++            if (!emit(O.STATE, [((revision + 1) & 127), ...state])) return;
++            revision = (revision + 1) & 127;
++            lastState = context;
++            sent = [];
++            sent.state = state.join(",");
++            nextText = 0;
++            refreshAt = t + RESEND_MS;
++            return;
++        }
++        const stateKey = state.join(",");
++        if (sent.state !== stateKey || t >= refreshAt) {
++            if (!emit(O.STATE, [revision, ...state])) return;
++            sent.state = stateKey;
++            if (t >= refreshAt) { sent = []; sent.state = stateKey; refreshAt = t + RESEND_MS; }
++            return;
++        }
++        const rows = textCells(view, t);
++        for (let n = 0; n < rows.length; n++) {
++            const i = (nextText + n) % rows.length;
++            const key = rows[i].join(",");
++            if (key === sent[i]) continue;
++            if (emit(O.TEXT, [revision, i, ...rows[i]])) {
++                sent[i] = key;
++                nextText = (i + 1) % rows.length;
++            }
++            break;
++        }
++    }
++    function resetAssembler() {
++        assembler = createSysexAssembler({ max: SMK_MAX_MESSAGE - 2, onMessage: onBody });
++    }
++    resetAssembler();
++
++    return {
++        setEnabled(on) {
++            if (on === presence.enabled) return;
++            if (on) session = (session + 1 + (now() & 8191)) & 16383 || 1;
++            presence.setEnabled(on, now(), send);
++            resetAssembler();
++        },
++        setFollow(on) { focus.setFollow(on); },
++        noteParamWrite(slot, key, value) {
++            if (!presence.present) return;
++            custom?.noteWrite(slot, key, value);
++            if (!customActive()) binding.noteWrite(slot, key, value, binding.pageView(focus.pageIndex));
++        },
++        reloadControls() {
++            custom?.reload();
++            if (presence.present) binding.invalidate();
++        },
++        feedMidi(bytes) {
++            if (!presence.enabled) return;
++            const t = now();
++            if (t - lastFragment > 125 && assembler.pending >= 0) resetAssembler();
++            lastFragment = t;
++            assembler.feed(bytes);
++        },
++        tick,
++        get present() { return presence.present; },
++    };
++}
+diff --git a/src/shared/surface_core.mjs b/src/shared/surface_core.mjs
+index 340d2e5..38afe5c 100644
+--- a/src/shared/surface_core.mjs
++++ b/src/shared/surface_core.mjs
+@@ -371,6 +371,7 @@ export function createBinding(opts) {
+         get controller() { return ctl; },
+         /** "<slot>:<component>" the controller holds, or null. */
+         get loaded() { return loaded; },
++        invalidate() { loaded = null; syncedPage = null; },
+         metaOf,
+         valueOf,
+         knobPages,
+diff --git a/tests/host/test_control_host.sh b/tests/host/test_control_host.sh
+index 78f822e..4b6bf62 100644
+--- a/tests/host/test_control_host.sh
++++ b/tests/host/test_control_host.sh
+@@ -151,7 +151,7 @@ import { SET_STATE_COPY_EXCLUDE } from './src/shadow/set_state_copy.mjs';
+ process.exit(SET_STATE_COPY_EXCLUDE.includes('controls.json') ? 1 : 0);
+ " || { echo "FAIL: set duplication does not copy controls.json"; exit 1; }
+ # The surface OWN writes go through the muted path, never straight to setSlotParam.
+-[ "$(grep -c 'setParam: (key, value) => surfaceSetParam(focus.slot, key, value),' "$UI")" = 2 ] \
++[ "$(grep -c 'setParam: (key, value) => surfaceSetParam(focus.slot, key, value),' "$UI")" = 3 ] \
+   || { echo "FAIL: a surface page controller writes around the learn mute"; exit 1; }
+ grep -q 'try { controlHost.observeWrite(slot, key, value); } catch (e) {}' "$UI" \
+   || { echo "FAIL: setSlotParam does not offer writes to the learn broker"; exit 1; }
+diff --git a/tests/host/test_e16_lifecycle.sh b/tests/host/test_e16_lifecycle.sh
+index 09e9885..3426d6e 100644
+--- a/tests/host/test_e16_lifecycle.sh
++++ b/tests/host/test_e16_lifecycle.sh
+@@ -183,7 +183,7 @@ function recorder() {
+   const p = (system ? system.params : []).find((x) => x.key === "external_surface");
+   if (!p) { console.log("FAIL external_surface is not on the Surfaces section"); fails++; }
+   else {
+-    eq("CC Only / E16 / EC4", p.options, ["CC Only", "E16", "EC4"]);
++    eq("CC Only / E16 / EC4 / SMK37", p.options, ["CC Only", "E16", "EC4", "SMK37"]);
+     eq("default off", p.default, 0);
+     eq("routed", !!GLOBAL_ROUTING.external_surface, true);
+   }
+diff --git a/tests/host/test_e16_wiring.sh b/tests/host/test_e16_wiring.sh
+index 76a3364..3ce67ea 100755
+--- a/tests/host/test_e16_wiring.sh
++++ b/tests/host/test_e16_wiring.sh
+@@ -857,8 +857,8 @@ grep -q "e16Nav = null" "$UI" && note "e16Nav is still the null seam"
+ # Driven from the tick and from the external MIDI path. A constructed surface
+ # nobody calls is the same gap one layer up.
+ # Through the registry (every surface, one loop each), so the pin is that the
+-# E16 AND the EC4 are IN it and that the loops call what they must.
+-grep -qE "return \[e16Surface, ec4Surface\]" "$UI" || note "the surfaces are not in externalSurfaces()"
++# E16, EC4 and SMK37 are in it and that the loops call what they must.
++grep -qE "return \[e16Surface, ec4Surface, smk37Surface\]" "$UI" || note "the surfaces are not in externalSurfaces()"
+ grep -qE "for \(const sf of externalSurfaces\(\)\) sf\.tick\(\)" "$UI" || note "the surface is never ticked"
+ grep -qE "for \(const sf of externalSurfaces\(\)\) sf\.feedMidi\(data\)" "$UI" || note "external MIDI never reaches the surface"
+ 
+diff --git a/tests/host/test_smk37_surface.sh b/tests/host/test_smk37_surface.sh
+new file mode 100755
+index 0000000..3140e1b
+--- /dev/null
++++ b/tests/host/test_smk37_surface.sh
+@@ -0,0 +1,54 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "$0")/../.."
++out="$(mktemp -d)"
++trap 'rm -rf "$out"' EXIT
++"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Isrc/host -x c -o "$out/claim" - <<'C'
++#include <assert.h>
++#include "smk37_claim.h"
++int main(void)
++{
++    bool owned = false;
++    assert(smk37_claim(&owned, 4, 0xf0, 0x7d, 0x53));
++    assert(smk37_claim(&owned, 4, 0x4d, 1, 65));
++    assert(!smk37_claim(&owned, 15, 0xf8, 0, 0));
++    assert(smk37_claim(&owned, 7, 1, 0, 0xf7));
++    assert(!owned);
++    assert(!smk37_claim(&owned, 9, 0x90, 48, 100));
++    assert(!smk37_claim(&owned, 11, 0xb0, 1, 110));
++    assert(!smk37_claim(&owned, 4, 0xf0, 0x7d, 0x52));
++    assert(!smk37_claim(&owned, 7, 0x46, 0, 0xf7));
++    assert(smk37_claim(&owned, 4, 0xf0, 0x7d, 0x53));
++    assert(!smk37_claim(&owned, 8, 0x80, 48, 0));
++    assert(!smk37_claim(&owned, 6, 0, 0xf7, 0));
++}
++C
++"$out/claim"
++node --input-type=module <<'JS'
++import assert from "node:assert/strict";
++import { packetize } from "./src/shared/e16_protocol.mjs";
++import { ATOMIC_MAX_PACKETS, createSysexAssembler } from "./src/shared/surface_core.mjs";
++import { SMK_ACTION, SMK_MAX_PAYLOAD, SMK_OP, SMK_TRANSPORT, parseSmkBody, smkAscii, smkMessage } from "./src/shared/smk37_protocol.mjs";
++
++const payload = [...Array(SMK_MAX_PAYLOAD).keys()];
++const full = smkMessage(SMK_OP.TEXT, 129, payload);
++assert.equal(packetize(full).length, ATOMIC_MAX_PACKETS * 4);
++assert.throws(() => smkMessage(SMK_OP.TEXT, 129, [...payload, 0]), RangeError);
++assert.throws(() => smkMessage(SMK_OP.TEXT, 129, [255]), RangeError);
++let messages = [];
++const reader = createSysexAssembler({ onMessage: (body) => messages.push(parseSmkBody(body)) });
++reader.feed(full.slice(0, 7));
++reader.feed([0xf8]);
++reader.feed(full.slice(7));
++assert.deepEqual(messages, [{ version: 1, op: SMK_OP.TEXT, session: 129, payload }]);
++const damaged = [...full];
++damaged[10] ^= 1;
++assert.equal(parseSmkBody(damaged.slice(1, -1)), null);
++assert.deepEqual(smkAscii("Écho éé"), [69, 99, 104, 111, 32, 101, 101]);
++assert.equal(SMK_ACTION.TRANSPORT, 8);
++assert.deepEqual(SMK_TRANSPORT, { PLAY: 0, RECORD: 1 });
++JS
++# Transport is a cable-0 tap of Move's Play (CC 85) and Record (CC 86) buttons.
++grep -q 'const cc = which === "record" ? 86 : 85;' src/shadow/shadow_ui.js
++grep -q 'move_midi_inject_to_move(\[0x0B, 0xB0, cc, 127, 0x0B, 0xB0, cc, 0\])' src/shadow/shadow_ui.js
++printf '%s\n' 'PASS SMK37 SysEx wire bounds, rejection, transport wiring and cable-2 ownership'
+diff --git a/tests/host/test_surface_layouts.sh b/tests/host/test_surface_layouts.sh
+index 790775b..ec3f4ba 100644
+--- a/tests/host/test_surface_layouts.sh
++++ b/tests/host/test_surface_layouts.sh
+@@ -253,10 +253,10 @@ perl -0ne 'exit(!/function currentEditFocus\(\) \{.*?if \(view === VIEWS\.COMPON
+   || note "Follow Focus cannot see a module that draws its own screen"
+ perl -0ne 'exit(!/function e16FollowFocus\(\) \{.*?\^\(synth\|fx\\d\+\|midi_fx\\d\+\)\$.*?\n\}/s)' "$UI" \
+   || note "Follow Focus follows synthesised settings components"
+-# A MODULE THAT DRAWS ITS OWN SCREEN publishes its knobs as ui_pages: both
++# A MODULE THAT DRAWS ITS OWN SCREEN publishes its knobs as ui_pages: all
+ # surfaces read through surfaceGetParam, which falls back to it ONLY when the
+ # hierarchy read failed.
+-[ "$(grep -c 'getParam: (key) => surfaceGetParam(focus.slot, key),' "$UI")" = 2 ] \
++[ "$(grep -c 'getParam: (key) => surfaceGetParam(focus.slot, key),' "$UI")" = 3 ] \
+   || note "a surface controller does not read through surfaceGetParam"
+ perl -0ne 'exit(!/function surfaceGetParam\(slot, key\) \{.*?if \(\(v === null \|\| v === undefined\) && \/:ui_hierarchy\$\/.*?:ui_pages/s)' "$UI" \
+   || note "surfaceGetParam no longer falls back to ui_pages on a failed hierarchy read"
+diff --git a/tests/host/test_surfaces_settings_visibility.sh b/tests/host/test_surfaces_settings_visibility.sh
+index f487ef5..8432c30 100644
+--- a/tests/host/test_surfaces_settings_visibility.sh
++++ b/tests/host/test_surfaces_settings_visibility.sh
+@@ -24,7 +24,7 @@ ctl = createController({ getParam: (k) => gio.getParam(k), setParam: (k, v) => g
+ ctl.load({ slot: 0, component: "global", prefix: "global", visible: gio.visible, paginate: false });
+ for (let i = 0; i < 30; i++) { t += 16; ctl.tick(); }
+ const surfaces = () => (ctl.pages.find((p) => p.name === "Surfaces") || {}).keys || [];
+-eq("the Surface row names CC Only first", G.SURFACES_PARAMS[0].options, ["CC Only", "E16", "EC4"]);
++eq("the Surface row names CC Only first", G.SURFACES_PARAMS[0].options, ["CC Only", "E16", "EC4", "SMK37"]);
+ eq("under CC Only: no Follow Focus, no Surface Nav", surfaces().filter(Boolean), ["external_surface", "ec4_setup"]);
+ ctl.goToPage(ctl.pages.findIndex((p) => p.name === "Surfaces"), { remember: false });
+ /* An enum steps one option per ENUM_DELTA_DIV (4) detents. */
