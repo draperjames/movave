@@ -1,17 +1,18 @@
-movave patch for smk37_open, squashed from b2d6bcbcd724adb13bcf85e44cfa16bb2c8153a8 to cbde4bb5c4d6ce1fc5cc096cfc57c43ccae9c8a6.
+movave patch for smk37_open, squashed from b2d6bcbcd724adb13bcf85e44cfa16bb2c8153a8 to 1e6d382a7a58c45bddb4d0744b08694fa52c852b.
 Apply with git apply. Commits:
   fc58884 Build the SMK37 Schwung controller firmware
   cbde4bb Add Move transport, octave shift, overview and pad colours
+  1e6d382 Split the list heading and show pages only where they apply
 ---
  app/midi_router.c    |   4 +
  app/project.c        |   8 +
  app/schwung_remote.c | 411 +++++++++++++++++++++++++++++++++++++++++++++++++++
  app/schwung_remote.h |  27 ++++
- app/screen.c         | 129 ++++++++++++++++
+ app/screen.c         | 140 ++++++++++++++++++
  app/smk37_controls.c |  25 ++++
  app/transfer.c       |   3 +
  app/version.h        |   6 +-
- 8 files changed, 610 insertions(+), 3 deletions(-)
+ 8 files changed, 621 insertions(+), 3 deletions(-)
 
 diff --git a/app/midi_router.c b/app/midi_router.c
 index 8f2af58..56ca52d 100644
@@ -510,7 +511,7 @@ index 0000000..a642955
 +
 +#endif
 diff --git a/app/screen.c b/app/screen.c
-index ac17f94..b592570 100644
+index ac17f94..38f45ff 100644
 --- a/app/screen.c
 +++ b/app/screen.c
 @@ -1,5 +1,6 @@
@@ -520,7 +521,7 @@ index ac17f94..b592570 100644
  #include "fm_patch.h"
  #include "version.h"
  #include "fm1_engine_control.h"
-@@ -1638,8 +1639,89 @@ static __attribute__((noinline, cold, minsize)) void draw_page_body(const struct
+@@ -1638,8 +1639,99 @@ static __attribute__((noinline, cold, minsize)) void draw_page_body(const struct
                             : "SELECT PAGE  HOME TRACKS";
      hint_draw(hint);
  }
@@ -553,7 +554,13 @@ index ac17f94..b592570 100644
 +    text(8, 47, remote_frame.text[1], 1, DIM, BACK);
 +    if (remote_frame.flags & SCHWUNG_FLAG_LIST) {
 +        /* Fields 3-10 are full-width rows. A leading byte 30 is the cursor. */
-+        text(8, 66, remote_frame.text[2], 1, ACCENT, BACK);
++        const char *heading = remote_frame.text[2], *detail = strchr(heading, 31);
++        char title[SCHWUNG_TEXT_BYTES];
++        size_t width = detail ? (size_t)(detail - heading) : strlen(heading);
++        memcpy(title, heading, width);
++        title[width] = 0;
++        text(8, 66, title, 1, ACCENT, BACK);
++        if (detail) text(116, 66, detail + 1, 1, DIM, BACK);
 +        for (unsigned i = 3; i < SCHWUNG_TEXT_ROWS; ++i) {
 +            const char *line = remote_frame.text[i];
 +            const unsigned chosen = line[0] == 30;
@@ -590,11 +597,15 @@ index ac17f94..b592570 100644
 +        text(x, y, line, 1, i == 2 ? ACCENT : TEXT, BACK);
 +        if (value) text(i == 2 ? 116 : x, i == 2 ? y : y + 11, value + 1, 1, DIM, BACK);
 +    }
-+    char footer[36] = "PAGE ";
-+    decimal(footer + 5, remote_frame.pages ? remote_frame.page + 1 : 0, 1);
-+    strcat(footer, "/");
-+    decimal(footer + strlen(footer), remote_frame.pages, 1);
-+    if (!remote_frame.channel) strcat(footer, "   SET SLOT MIDI CHANNELS");
++    /* Mixer (1) and Browser (2) have no parameter pages. */
++    char footer[36] = "";
++    if (remote_frame.mode != 1 && remote_frame.mode != 2 && remote_frame.pages) {
++        strcpy(footer, "PAGE ");
++        decimal(footer + 5, remote_frame.page + 1, 1);
++        strcat(footer, "/");
++        decimal(footer + strlen(footer), remote_frame.pages, 1);
++    }
++    if (!remote_frame.channel) strcat(footer, *footer ? "   SET SLOT MIDI CHANNELS" : "SET SLOT MIDI CHANNELS");
 +    text(8, 228, footer, 1, DIM, BACK);
 +}
 +
@@ -610,7 +621,7 @@ index ac17f94..b592570 100644
      draw_page_body(ble);
      if (shift_visible && !boot_active && (paint_rendering || cache->shortcut_cache != track)) {
          cache->shortcut_cache = track;
-@@ -1662,6 +1744,7 @@ static void draw_page(const struct fm1_ble_status *ble)
+@@ -1662,6 +1754,7 @@ static void draw_page(const struct fm1_ble_status *ble)
      cache->hold_cache = width;
      erase(8, 27, 224, 2);
      if (width) paint_fill(8, 27, width, 2, ACCENT);
@@ -618,7 +629,7 @@ index ac17f94..b592570 100644
  }
  static void draw(const struct fm1_ble_status *ble)
  {
-@@ -1830,6 +1913,14 @@ static void toggle_step(unsigned step)
+@@ -1830,6 +1923,14 @@ static void toggle_step(unsigned step)
  void groove_screen_init(void)
  {
      smk37_controls_reset();
@@ -633,7 +644,7 @@ index ac17f94..b592570 100644
      track = cursor = drum = writing = page = fm_group = op = 0;
      music_page = subpage_return = project_return = rec_before_press = OVERVIEW;
      rec_down = rec_used = 0;
-@@ -1892,6 +1983,7 @@ void groove_screen_init(void)
+@@ -1892,6 +1993,7 @@ void groove_screen_init(void)
      draw(&ble);
      paint_flush();
      frame_ms = fm1_millis();
@@ -641,7 +652,7 @@ index ac17f94..b592570 100644
  }
  static void select_track(int delta)
  {
-@@ -2668,6 +2760,38 @@ void groove_screen_control(void)
+@@ -2668,6 +2770,39 @@ void groove_screen_control(void)
  {
      struct fm1_controls controls;
      fm1_controls_read(&controls);
@@ -664,7 +675,8 @@ index ac17f94..b592570 100644
 +                fm1_led_set(1, next->octave > 0);
 +            }
 +            if (next->page != remote_frame.page || next->pages != remote_frame.pages ||
-+                next->channel != remote_frame.channel) paint_mark(0, 224, 240, 16);
++                next->mode != remote_frame.mode || next->channel != remote_frame.channel)
++                paint_mark(0, 224, 240, 16);
 +            static const uint8_t y[SCHWUNG_TEXT_ROWS] = {31, 47, 66, 90, 90, 123, 123, 156, 156, 189, 189};
 +            const unsigned list = next->flags & SCHWUNG_FLAG_LIST;
 +            for (unsigned i = 0; i < SCHWUNG_TEXT_ROWS; ++i)
@@ -680,7 +692,7 @@ index ac17f94..b592570 100644
      if (shift_visible != smk37_shift()) {
          shift_visible = smk37_shift();
          saved_cache.shown_page = ~0U;
-@@ -2793,10 +2917,14 @@ void groove_screen_control(void)
+@@ -2793,10 +2928,14 @@ void groove_screen_control(void)
          draw(&ble);
      }
      paint_flush();
@@ -695,7 +707,7 @@ index ac17f94..b592570 100644
      unsigned transport = command == 1 || command == 9 ? 0xfc :
                           command == 2 || command == 3 || command == 6 ? 0xfb : 0;
      if (!transport && command != 7) return;
-@@ -2804,6 +2932,7 @@ void groove_screen_mmc(unsigned command)
+@@ -2804,6 +2943,7 @@ void groove_screen_mmc(unsigned command)
      rec_down = 0;
      groove_edit_record(writing, track, cursor);
      if (transport) (void)post((uint8_t)transport, 0, 0, 1);
