@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "movave",
+  "project_id": "43545938-45e2-4d39-b5a4-e5dfced43543"
+}
