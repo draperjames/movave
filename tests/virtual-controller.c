@@ -23,11 +23,16 @@ int fm1_midi_send_port(unsigned port, const uint8_t *bytes, size_t count)
     return 0;
 }
 
-static unsigned take(char **cursor)
+static const char *take(char **cursor)
 {
     char *value = strtok_r(NULL, " \t\r\n", cursor);
     if (!value) exit(2);
-    return (unsigned)strtoul(value, NULL, 10);
+    return value;
+}
+
+static unsigned take_unsigned(char **cursor)
+{
+    return (unsigned)strtoul(take(cursor), NULL, 10);
 }
 
 static void render(void)
@@ -63,20 +68,20 @@ int main(void)
         if (!verb) continue;
         pending = 0;
         fputs("{\"midi\":[", stdout);
-        if (!strcmp(verb, "arm")) schwung_remote_arm(take(&cursor));
-        else if (!strcmp(verb, "advance")) { time_ms += take(&cursor); schwung_remote_poll(); }
-        else if (!strcmp(verb, "wait")) time_ms += take(&cursor);
+        if (!strcmp(verb, "arm")) schwung_remote_arm(take_unsigned(&cursor));
+        else if (!strcmp(verb, "advance")) { time_ms += take_unsigned(&cursor); schwung_remote_poll(); }
+        else if (!strcmp(verb, "wait")) time_ms += take_unsigned(&cursor);
         else if (!strcmp(verb, "event")) {
-            unsigned kind = take(&cursor), id = take(&cursor);
-            schwung_remote_event(kind, id, (int)take(&cursor));
+            unsigned kind = take_unsigned(&cursor), id = take_unsigned(&cursor);
+            schwung_remote_event(kind, id, (int)strtol(take(&cursor), NULL, 10));
         } else if (!strcmp(verb, "input")) {
-            unsigned port = take(&cursor), count = take(&cursor);
+            unsigned port = take_unsigned(&cursor), count = take_unsigned(&cursor);
             uint8_t bytes[128];
             if (count > sizeof bytes) exit(2);
-            for (unsigned i = 0; i < count; ++i) bytes[i] = (uint8_t)take(&cursor);
+            for (unsigned i = 0; i < count; ++i) bytes[i] = (uint8_t)take_unsigned(&cursor);
             schwung_remote_receive(port, bytes, count);
-        } else if (!strcmp(verb, "ready")) ready = take(&cursor);
-        else if (!strcmp(verb, "blocked")) blocked = take(&cursor);
+        } else if (!strcmp(verb, "ready")) ready = take_unsigned(&cursor);
+        else if (!strcmp(verb, "blocked")) blocked = take_unsigned(&cursor);
         else exit(2);
         fputs("],\"state\":", stdout);
         render();

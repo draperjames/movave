@@ -8,8 +8,9 @@ firmware="${SMK37_SOURCE:-$PWD/upstream/smk37_open}"
   -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror \
   -I"$firmware/sdk/include" -I"$firmware/app" \
   "$firmware/app/schwung_remote.c" tests/virtual-controller.c -o "$out/virtual-controller"
-case "${1:-}" in
-  --manual) "$out/virtual-controller" ;;
-  '') node tests/loopback.mjs "$out/virtual-controller" ;;
-  *) printf 'Usage: %s [--manual]\n' "$0" >&2; exit 2 ;;
-esac
+if [[ "${1:-}" == --manual ]]; then
+  "$out/virtual-controller"
+else
+  if [[ $# -eq 0 ]]; then set -- tests/*.test.mjs; fi
+  SMK37_SIMULATOR="$out/virtual-controller" node --test "$@"
+fi
