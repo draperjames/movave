@@ -1,19 +1,17 @@
-From fc58884cae8d88fb379bad1b0cae3ddfcbb19eb6 Mon Sep 17 00:00:00 2001
-From: James Draper <draperjames@Jamess-MacBook-Pro-2.local>
-Date: Thu, 26 Nov 2026 21:46:35 -0500
-Subject: [PATCH] Build the SMK37 Schwung controller firmware
-
-Includes uncommitted Beta 2 changes. Apply with git apply.
+movave patch for smk37_open, squashed from b2d6bcbcd724adb13bcf85e44cfa16bb2c8153a8 to cbde4bb5c4d6ce1fc5cc096cfc57c43ccae9c8a6.
+Apply with git apply. Commits:
+  fc58884 Build the SMK37 Schwung controller firmware
+  cbde4bb Add Move transport, octave shift, overview and pad colours
 ---
  app/midi_router.c    |   4 +
- app/project.c        |   8 ++
- app/schwung_remote.c | 378 +++++++++++++++++++++++++++++++++++++++++++++++++++
- app/schwung_remote.h |  25 ++++
- app/screen.c         | 107 +++++++++++++++
- app/smk37_controls.c |  19 +++
+ app/project.c        |   8 +
+ app/schwung_remote.c | 411 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ app/schwung_remote.h |  27 ++++
+ app/screen.c         | 129 ++++++++++++++++
+ app/smk37_controls.c |  25 ++++
  app/transfer.c       |   3 +
  app/version.h        |   6 +-
- 8 files changed, 547 insertions(+), 3 deletions(-)
+ 8 files changed, 610 insertions(+), 3 deletions(-)
 
 diff --git a/app/midi_router.c b/app/midi_router.c
 index 8f2af58..56ca52d 100644
@@ -63,10 +61,10 @@ index e472be1..d9552c5 100644
      }
 diff --git a/app/schwung_remote.c b/app/schwung_remote.c
 new file mode 100644
-index 0000000..c822c5d
+index 0000000..e05c2d4
 --- /dev/null
 +++ b/app/schwung_remote.c
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,411 @@
 +/* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
 +#include "schwung_remote.h"
 +
@@ -82,13 +80,13 @@ index 0000000..c822c5d
 +#endif
 +
 +enum { WIRE_VERSION = 1, FRAME = 36, TIMEOUT = 2400, INPUT_CAPACITY = 16 };
-+enum { PROBE = 1, EXIT, STATE, TEXT, HELLO = 65, TURN, FADER, ACTION };
-+enum { SLOT, PAGE, COMPONENT, MODE, SELECT, MUTE, SOLO, SHIFT, TRANSPORT };
++enum { PROBE = 1, EXIT, STATE, TEXT, PADS, HELLO = 65, TURN, FADER, ACTION };
++enum { SLOT, PAGE, COMPONENT, MODE, SELECT, MUTE, SOLO, SHIFT, TRANSPORT, OVERVIEW };
 +enum { INSTRUMENT, MIXER, BROWSER, DRUM };
 +/* Physical scanner IDs. Printed names follow the Open SDK button map. */
 +enum { BUTTON_SHIFT = 0, BUTTON_OCTAVE_DOWN = 4, BUTTON_OCTAVE_UP = 5, BUTTON_MODE = 7,
 +    BUTTON_COMPONENT = 10, BUTTON_HOME = 12, BUTTON_PAGE = 13, BUTTON_PLAY = 16, BUTTON_RECORD = 17 };
-+enum { OCTAVE_RANGE = 3 };
++enum { OCTAVE_RANGE = 3, HOME_TAP_MS = 400 };
 +
 +static SHARED_WORD armed;
 +static unsigned session, port, revision, have_state, dirty, hello_pending, turn_cursor, last_input;
@@ -97,6 +95,9 @@ index 0000000..c822c5d
 +static int8_t turns[8];
 +static uint8_t faders[4], known_faders, dirty_faders;
 +static uint8_t shift, fader_seed, pedal, modwheel, bend = 64;
++/* Patch held: the project overview. A short press with no choice is a tap. */
++static uint8_t overview, overview_used;
++static uint32_t home_at;
 +static uint16_t sustain_channels, panic_channels[3], pitch_channels, modulation_channels;
 +static uint8_t note_channels[53], note_values[53], release_pending[53];
 +static int8_t octave;
@@ -149,7 +150,7 @@ index 0000000..c822c5d
 +    memset(note_channels, 0, sizeof note_channels);
 +    memset(release_pending, 0, sizeof release_pending);
 +    sustain_channels = pitch_channels = modulation_channels = 0;
-+    shift = pedal = modwheel = 0;
++    shift = pedal = modwheel = overview = overview_used = 0;
 +    bend = 64;
 +    command_read = command_write;
 +    memset(turns, 0, sizeof turns);
@@ -221,7 +222,7 @@ index 0000000..c822c5d
 +    if (op == EXIT && !count) {
 +        clear_session();
 +    } else if (op == STATE && count == 10 && d[1] < 4 && d[2] <= DRUM &&
-+               d[5] == port && d[6] < 16 && d[7] < 16 && d[8] <= 16 && d[9] < 2) {
++               d[5] == port && d[6] < 16 && d[7] < 16 && d[8] <= 16 && d[9] < 4) {
 +        if (!have_state || d[0] != revision) {
 +            memset(view.text, 0, sizeof view.text);
 +            dirty = 1;
@@ -238,11 +239,19 @@ index 0000000..c822c5d
 +    } else if (op == TEXT && have_state && count >= 2 && d[0] == revision && d[1] < SCHWUNG_TEXT_ROWS) {
 +        char *row = view.text[d[1]];
 +        for (unsigned i = 2; i < count; ++i)
-+            if (d[i] != 31 && (d[i] < 32 || d[i] > 126)) return;
++            if (d[i] != 30 && d[i] != 31 && (d[i] < 32 || d[i] > 126)) return;
 +        if (strlen(row) != count - 2 || memcmp(row, d + 2, count - 2)) {
 +            memcpy(row, d + 2, count - 2);
 +            row[count - 2] = 0;
 +            dirty = 1;
++        }
++    } else if (op == PADS && have_state && count == 25 && d[0] < 2) {
++        /* Eight pads of 6-bit RGB. The stock firmware stays below 0x40 too. */
++        for (unsigned i = 1; i < count; ++i) if (d[i] > 63) return;
++        for (unsigned i = 0; i < 8; ++i) {
++            const uint32_t rgb = (uint32_t)d[1 + 3 * i] << 16 | (uint32_t)d[2 + 3 * i] << 8 | d[3 + 3 * i];
++            uint32_t *pad = &view.pads[d[0] * 8 + i];
++            if (*pad != rgb) { *pad = rgb; dirty = 1; }
 +        }
 +    }
 +}
@@ -311,11 +320,24 @@ index 0000000..c822c5d
 +        return;
 +    }
 +    if (!port) return;
++    if (kind == SMK37_BUTTON && id == BUTTON_HOME) {
++        const uint32_t now = fm1_millis();
++        if (value && !overview) {
++            overview = 1;
++            overview_used = 0;
++            home_at = now;
++            action(OVERVIEW, 1);
++        } else if (!value && overview) {
++            overview = 0;
++            action(OVERVIEW, 0);
++            if (!overview_used && now - home_at < HOME_TAP_MS) action(MODE, INSTRUMENT);
++        }
++        return;
++    }
 +    if (kind == SMK37_BUTTON && value) {
 +        switch (id) {
 +        case BUTTON_MODE: action(MODE, view.mode == DRUM ? INSTRUMENT : DRUM); break;
 +        case BUTTON_COMPONENT: action(COMPONENT, !shift); break;
-+        case BUTTON_HOME: action(MODE, INSTRUMENT); break;
 +        case BUTTON_PAGE: action(PAGE, !shift); break;
 +        case BUTTON_PLAY: action(TRANSPORT, 0); break;
 +        case BUTTON_RECORD: action(TRANSPORT, 1); break;
@@ -333,8 +355,12 @@ index 0000000..c822c5d
 +        default: break;
 +        }
 +    } else if (kind == SMK37_ENCODER && id < 8) {
++        if (overview) overview_used = 1;
 +        int sum = turns[id] + value;
 +        turns[id] = (int8_t)(sum > 63 ? 63 : (sum < -63 ? -63 : sum));
++    } else if (kind == SMK37_PAD && id < 16 && overview && !(note_channels[37 + id] && !value)) {
++        /* Pads 1-4 choose a slot in every mode, Drums included. */
++        if (value && id < 4) { action(SLOT, id); overview_used = 1; }
 +    } else if (kind == SMK37_PAD && id < 16 && (shift || view.mode != DRUM) &&
 +               !(note_channels[37 + id] && !value)) {
 +        if (!value) return;
@@ -439,6 +465,11 @@ index 0000000..c822c5d
 +    last_input = now;
 +}
 +
++uint32_t schwung_remote_pad(unsigned pad)
++{
++    return pad < 16 && view.transport ? view.pads[pad] : 0;
++}
++
 +const struct schwung_remote_view *schwung_remote_view(void)
 +{
 +    if (!dirty) return NULL;
@@ -447,10 +478,10 @@ index 0000000..c822c5d
 +}
 diff --git a/app/schwung_remote.h b/app/schwung_remote.h
 new file mode 100644
-index 0000000..4be44b6
+index 0000000..a642955
 --- /dev/null
 +++ b/app/schwung_remote.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,27 @@
 +/* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
 +#ifndef SCHWUNG_REMOTE_H
 +#define SCHWUNG_REMOTE_H
@@ -459,11 +490,12 @@ index 0000000..4be44b6
 +
 +enum { SCHWUNG_TEXT_ROWS = 11, SCHWUNG_TEXT_BYTES = 25 };
 +
-+enum { SCHWUNG_FLAG_PLAYING = 1 };
++enum { SCHWUNG_FLAG_PLAYING = 1, SCHWUNG_FLAG_LIST = 2 };
 +
 +struct schwung_remote_view {
 +    uint8_t transport, slot, mode, page, pages, muted, soloed, channel, flags;
 +    int8_t octave;
++    uint32_t pads[16];
 +    char text[SCHWUNG_TEXT_ROWS][SCHWUNG_TEXT_BYTES];
 +};
 +
@@ -474,10 +506,11 @@ index 0000000..4be44b6
 +void schwung_remote_event(unsigned kind, unsigned id, int value);
 +void schwung_remote_panic(void);
 +const struct schwung_remote_view *schwung_remote_view(void);
++uint32_t schwung_remote_pad(unsigned pad);
 +
 +#endif
 diff --git a/app/screen.c b/app/screen.c
-index ac17f94..0bfb4c5 100644
+index ac17f94..b592570 100644
 --- a/app/screen.c
 +++ b/app/screen.c
 @@ -1,5 +1,6 @@
@@ -487,7 +520,7 @@ index ac17f94..0bfb4c5 100644
  #include "fm_patch.h"
  #include "version.h"
  #include "fm1_engine_control.h"
-@@ -1638,8 +1639,70 @@ static __attribute__((noinline, cold, minsize)) void draw_page_body(const struct
+@@ -1638,8 +1639,89 @@ static __attribute__((noinline, cold, minsize)) void draw_page_body(const struct
                             : "SELECT PAGE  HOME TRACKS";
      hint_draw(hint);
  }
@@ -518,6 +551,25 @@ index ac17f94..0bfb4c5 100644
 +    }
 +    text(8, 31, remote_frame.text[0], 1, TEXT, BACK);
 +    text(8, 47, remote_frame.text[1], 1, DIM, BACK);
++    if (remote_frame.flags & SCHWUNG_FLAG_LIST) {
++        /* Fields 3-10 are full-width rows. A leading byte 30 is the cursor. */
++        text(8, 66, remote_frame.text[2], 1, ACCENT, BACK);
++        for (unsigned i = 3; i < SCHWUNG_TEXT_ROWS; ++i) {
++            const char *line = remote_frame.text[i];
++            const unsigned chosen = line[0] == 30;
++            char label[SCHWUNG_TEXT_BYTES + 2] = "  ";
++            if (chosen) { label[0] = '>'; ++line; }
++            const char *value = strchr(line, 31);
++            size_t len = value ? (size_t)(value - line) : strlen(line);
++            if (len > 18) len = 18;
++            memcpy(label + 2, line, len);
++            label[len + 2] = 0;
++            const unsigned y = 90 + (i - 3) * 17;
++            text(8, y, label, 1, chosen ? ACCENT : TEXT, BACK);
++            if (value) text(130, y, value + 1, 1, DIM, BACK);
++        }
++        return;
++    }
 +    for (unsigned i = 2; i < SCHWUNG_TEXT_ROWS; ++i) {
 +        unsigned cell = i > 2 ? i - 3 : 0;
 +        unsigned y = i == 2 ? 66 : 90 + (cell / 2) * 33;
@@ -558,7 +610,7 @@ index ac17f94..0bfb4c5 100644
      draw_page_body(ble);
      if (shift_visible && !boot_active && (paint_rendering || cache->shortcut_cache != track)) {
          cache->shortcut_cache = track;
-@@ -1662,6 +1725,7 @@ static void draw_page(const struct fm1_ble_status *ble)
+@@ -1662,6 +1744,7 @@ static void draw_page(const struct fm1_ble_status *ble)
      cache->hold_cache = width;
      erase(8, 27, 224, 2);
      if (width) paint_fill(8, 27, width, 2, ACCENT);
@@ -566,7 +618,7 @@ index ac17f94..0bfb4c5 100644
  }
  static void draw(const struct fm1_ble_status *ble)
  {
-@@ -1830,6 +1894,14 @@ static void toggle_step(unsigned step)
+@@ -1830,6 +1913,14 @@ static void toggle_step(unsigned step)
  void groove_screen_init(void)
  {
      smk37_controls_reset();
@@ -581,7 +633,7 @@ index ac17f94..0bfb4c5 100644
      track = cursor = drum = writing = page = fm_group = op = 0;
      music_page = subpage_return = project_return = rec_before_press = OVERVIEW;
      rec_down = rec_used = 0;
-@@ -1892,6 +1964,7 @@ void groove_screen_init(void)
+@@ -1892,6 +1983,7 @@ void groove_screen_init(void)
      draw(&ble);
      paint_flush();
      frame_ms = fm1_millis();
@@ -589,7 +641,7 @@ index ac17f94..0bfb4c5 100644
  }
  static void select_track(int delta)
  {
-@@ -2668,6 +2741,35 @@ void groove_screen_control(void)
+@@ -2668,6 +2760,38 @@ void groove_screen_control(void)
  {
      struct fm1_controls controls;
      fm1_controls_read(&controls);
@@ -601,6 +653,7 @@ index ac17f94..0bfb4c5 100644
 +        remote_visible = active;
 +        if (next) {
 +            if (next->transport != remote_frame.transport) redraw = 1;
++            if ((next->flags ^ remote_frame.flags) & SCHWUNG_FLAG_LIST) redraw = 1;
 +            if (next->slot != remote_frame.slot || next->flags != remote_frame.flags ||
 +                next->octave != remote_frame.octave) paint_mark(0, 0, 240, 24);
 +            /* FM1 IDs 12, 0 and 1 are SEQ PLAY, OCTAVE- and OCTAVE+. */
@@ -613,8 +666,10 @@ index ac17f94..0bfb4c5 100644
 +            if (next->page != remote_frame.page || next->pages != remote_frame.pages ||
 +                next->channel != remote_frame.channel) paint_mark(0, 224, 240, 16);
 +            static const uint8_t y[SCHWUNG_TEXT_ROWS] = {31, 47, 66, 90, 90, 123, 123, 156, 156, 189, 189};
++            const unsigned list = next->flags & SCHWUNG_FLAG_LIST;
 +            for (unsigned i = 0; i < SCHWUNG_TEXT_ROWS; ++i)
-+                if (strcmp(next->text[i], remote_frame.text[i])) paint_mark(0, y[i], 240, 18);
++                if (strcmp(next->text[i], remote_frame.text[i]))
++                    paint_mark(0, list && i > 2 ? 90 + (i - 3) * 17 : y[i], 240, 18);
 +            remote_frame = *next;
 +        }
 +        if (redraw) paint_mark(0, 0, 240, 240);
@@ -625,7 +680,7 @@ index ac17f94..0bfb4c5 100644
      if (shift_visible != smk37_shift()) {
          shift_visible = smk37_shift();
          saved_cache.shown_page = ~0U;
-@@ -2793,10 +2895,14 @@ void groove_screen_control(void)
+@@ -2793,10 +2917,14 @@ void groove_screen_control(void)
          draw(&ble);
      }
      paint_flush();
@@ -640,7 +695,7 @@ index ac17f94..0bfb4c5 100644
      unsigned transport = command == 1 || command == 9 ? 0xfc :
                           command == 2 || command == 3 || command == 6 ? 0xfb : 0;
      if (!transport && command != 7) return;
-@@ -2804,6 +2910,7 @@ void groove_screen_mmc(unsigned command)
+@@ -2804,6 +2932,7 @@ void groove_screen_mmc(unsigned command)
      rec_down = 0;
      groove_edit_record(writing, track, cursor);
      if (transport) (void)post((uint8_t)transport, 0, 0, 1);
@@ -649,7 +704,7 @@ index ac17f94..0bfb4c5 100644
  unsigned smk37_screen_track(void) { return track; }
  int smk37_screen_octave(void) { return octave; }
 diff --git a/app/smk37_controls.c b/app/smk37_controls.c
-index 31ca5d3..22b940e 100644
+index 31ca5d3..35d226b 100644
 --- a/app/smk37_controls.c
 +++ b/app/smk37_controls.c
 @@ -2,6 +2,7 @@
@@ -713,6 +768,26 @@ index 31ca5d3..22b940e 100644
  }
  
  void smk37_controls_snapshot(struct fm1_controls *out)
+@@ -314,6 +333,11 @@ unsigned smk37_pad_aftertouch(void)
+ { return channel_pressure[groove_midi_input_channel(smk37_performance_track(1))]; }
+ uint32_t smk37_pad_color(unsigned pad,unsigned lit)
+ {
++#ifndef FM1_OPEN_WEB
++    /* Controller mode: Schwung chooses every pad colour. */
++    (void)lit;
++    return schwung_remote_pad(pad);
++#else
+     if(smk37_shift()) {
+         if(pad<8)return pad==smk37_screen_track()?0x183030:0x041010;
+         if(groove_track_role(pad-8)==GROOVE_TRACK_OFF)return 0x040404;
+@@ -321,6 +345,7 @@ uint32_t smk37_pad_color(unsigned pad,unsigned lit)
+         return view.muted?0x301008:0x081808;
+     }
+     return lit?0x183010:step_pads?0x100818:0x040804;
++#endif
+ }
+ unsigned smk37_pickup_mask(void) {return pickup;}
+ uint32_t smk37_fader_feedback(void) {return fader_feedback;}
 diff --git a/app/transfer.c b/app/transfer.c
 index 8c5534c..a0814ad 100644
 --- a/app/transfer.c

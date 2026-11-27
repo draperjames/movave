@@ -14,7 +14,7 @@ corresponding model scanner.
 | Modulation wheel | CC1 |
 | Sustain pedal | CC64 |
 | Shift + Fader Bank | Pause or resume controller output |
-| Patch/Home button | Instrument mode |
+| Patch/Home button | Tap: Instrument mode. Hold: project overview |
 | Pad/Step button | Toggle Drum mode |
 | Globe button | Next component, previous with Shift |
 | Octave − / Octave + | Shift the keys one octave, ±3. Shift + either returns to centre. Its LED shows the direction |
@@ -24,6 +24,17 @@ corresponding model scanner.
 | Pads 1–4 | Select slots 1–4 |
 | Pads 5–8 | Instrument, Mixer, Browser and Drums |
 | Pads 9–16 | Click cells 1–8 in Instrument mode. In Mixer, 9–12 mute and 13–16 solo |
+
+Holding Patch shows the four slots with their modules and presets,
+the selected slot's effect count, and lights pads 1–4 in slot colours.
+Pads 1–4 or encoder 1 choose a slot, Drum mode included. Releasing
+Patch returns to the previous mode.
+
+Pads are lit by Schwung. Slots use blue, green, yellow and orange,
+bright when selected, dim otherwise and grey when empty. Mode pads 5–8
+show the current mode. Pads 9–16 show available cells, mutes in red
+and solos in yellow. In Drum mode every pad takes the slot colour.
+Pad colour order needs a physical check.
 
 A held key releases the note it started, even after an octave change.
 The LCD header shows PLAY while Move plays and the octave when it is not

@@ -17,6 +17,7 @@ checks do not replace a test on Move and an Elite.
 | Native C / JS loopback | Passed under C address and undefined behaviour sanitizers. USB and BLE port selection and protocol handling use emulated endpoints |
 | Beta 2 V03 Elite | PI32v2 build and packer passed twice with identical bytes. Package check passed for `SMK-37 Elite_8000003` |
 | Beta 2 loopback | Passed under sanitizers with Para paging, Seq Play/Record transport presses, play-state flags, octave limits and reset, and a key held across an octave change |
+| Beta 2 overview | Loopback covers the Patch hold overview, slot choice from Drum mode with no notes sent, encoder stepping, tap versus hold, list rows and pad colour frames |
 | Beta 2 Schwung | 28 surface host tests passed on macOS. The full host and shadow runners gave the same 32 failures with and without the change |
 | Hardware | No authorized installation, live USB or BLE test, or performance measurement occurred |
 

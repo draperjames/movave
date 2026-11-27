@@ -2,7 +2,8 @@
 
 **November 26, 2026. Bench beta 2 (in progress).** Beta 2 adds Move
 transport from Seq Play and Seq Record, play-state feedback and a local
-octave shift. Page navigation moves to Para. STATE gains a flags field,
+octave shift, a hold-Patch project overview and Schwung-driven pad
+colours. Page navigation moves to Para. STATE gains a flags field,
 so Beta 1 firmware and the Beta 2 driver do not interoperate.
 
 **Bench beta 1.** Source compiled for SMK37 Elite,
@@ -17,7 +18,7 @@ passed device-free simulation. Physical validation remains open.
 | Offline updater | Beta 1 workbench built. The Beta 2 workbench needs the firmware tree committed first, because its source archive is built from Git |
 | Wireless | Keyboard-side BLE MIDI peripheral implemented with the official SDK. Single-jack USB adapter is the first physical validation route |
 | Native Bluetooth | Unknown on the target. Read-only SSH did not connect |
-| Upstream changes | Local Schwung branch `codex/smk37-surface` and draft contribution. Firmware branch `codex/schwung-remote` |
+| Upstream changes | Local Schwung branch `movave/smk37-surface` and draft contribution. Firmware branch `movave/schwung-remote` |
 | Beads | Homebrew Beads 1.3.2, local Dolt database and Codex hooks initialized |
 
 The beta covers four-slot control, module and indexed preset browsing,

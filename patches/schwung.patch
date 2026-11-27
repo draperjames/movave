@@ -1,28 +1,26 @@
-From 7626ea2bd4dffc32e3b628fee79d15ff59512033 Mon Sep 17 00:00:00 2001
-From: James Draper <draperjames@Jamess-MacBook-Pro-2.local>
-Date: Thu, 26 Nov 2026 21:46:35 -0500
-Subject: [PATCH] Add the SMK37 external control surface
-
-Includes uncommitted Beta 2 changes. Apply with git apply.
+movave patch for schwung, squashed from 878f8a643bf05db39b4969ed5a2cbe2841967b8b to 9748f4e423f0e876d4ce0cac07a980949d40a0ad.
+Apply with git apply. Commits:
+  7626ea2 Add the SMK37 external control surface
+  9748f4e SMK37: transport, project overview and pad colours
 ---
  docs/API.md                                     |  21 ++
  src/host/smk37_claim.h                          |  25 ++
  src/schwung_shim.c                              |  14 +-
  src/shadow/shadow_ui.c                          |   2 +-
- src/shadow/shadow_ui.js                         | 118 +++++++-
+ src/shadow/shadow_ui.js                         | 118 +++++-
  src/shadow/shadow_ui_global_grid.mjs            |   2 +-
  src/shared/help_content.json                    |  11 +-
  src/shared/layout_custom.mjs                    |   1 +
- src/shared/smk37_protocol.mjs                   |  39 +++
- src/shared/smk37_surface.mjs                    | 380 ++++++++++++++++++++++++
+ src/shared/smk37_protocol.mjs                   |  42 +++
+ src/shared/smk37_surface.mjs                    | 467 ++++++++++++++++++++++++
  src/shared/surface_core.mjs                     |   1 +
  tests/host/test_control_host.sh                 |   2 +-
  tests/host/test_e16_lifecycle.sh                |   2 +-
  tests/host/test_e16_wiring.sh                   |   4 +-
- tests/host/test_smk37_surface.sh                |  54 ++++
+ tests/host/test_smk37_surface.sh                |  58 +++
  tests/host/test_surface_layouts.sh              |   4 +-
  tests/host/test_surfaces_settings_visibility.sh |   2 +-
- 17 files changed, 658 insertions(+), 24 deletions(-)
+ 17 files changed, 752 insertions(+), 24 deletions(-)
 
 diff --git a/docs/API.md b/docs/API.md
 index 898c9ef..53675e9 100644
@@ -382,10 +380,10 @@ index ef703fe..c5560df 100644
          handle(ev, t) {
 diff --git a/src/shared/smk37_protocol.mjs b/src/shared/smk37_protocol.mjs
 new file mode 100644
-index 0000000..04d87cb
+index 0000000..c3551d1
 --- /dev/null
 +++ b/src/shared/smk37_protocol.mjs
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,42 @@
 +/* SPDX-License-Identifier: MIT */
 +import { ATOMIC_MAX_PACKETS } from "./surface_core.mjs";
 +
@@ -393,12 +391,15 @@ index 0000000..04d87cb
 +export const SMK_VERSION = 1;
 +export const SMK_MAX_MESSAGE = ATOMIC_MAX_PACKETS * 3;
 +export const SMK_MAX_PAYLOAD = SMK_MAX_MESSAGE - 10;
-+export const SMK_OP = Object.freeze({ PROBE: 1, EXIT: 2, STATE: 3, TEXT: 4,
++export const SMK_OP = Object.freeze({ PROBE: 1, EXIT: 2, STATE: 3, TEXT: 4, PADS: 5,
 +    HELLO: 65, TURN: 66, FADER: 67, ACTION: 68 });
 +export const SMK_ACTION = Object.freeze({ SLOT: 0, PAGE: 1, COMPONENT: 2, MODE: 3,
-+    SELECT: 4, MUTE: 5, SOLO: 6, SHIFT: 7, TRANSPORT: 8 });
++    SELECT: 4, MUTE: 5, SOLO: 6, SHIFT: 7, TRANSPORT: 8, OVERVIEW: 9 });
 +export const SMK_TRANSPORT = Object.freeze({ PLAY: 0, RECORD: 1 });
-+export const SMK_FLAG = Object.freeze({ PLAYING: 1 });
++export const SMK_FLAG = Object.freeze({ PLAYING: 1, LIST: 2 });
++/* TEXT byte 30 opens a list row that carries the cursor. Byte 31 splits
++ * a label from its value. */
++export const SMK_TEXT = Object.freeze({ CURSOR: 30, VALUE: 31 });
 +export const SMK_MODE = Object.freeze({ INSTRUMENT: 0, MIXER: 1, BROWSER: 2, DRUM: 3 });
 +
 +export function smkMessage(op, session, payload = []) {
@@ -427,10 +428,10 @@ index 0000000..04d87cb
 +}
 diff --git a/src/shared/smk37_surface.mjs b/src/shared/smk37_surface.mjs
 new file mode 100644
-index 0000000..7ab2188
+index 0000000..48909a5
 --- /dev/null
 +++ b/src/shared/smk37_surface.mjs
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,467 @@
 +/* SPDX-License-Identifier: MIT */
 +import { createBinding, createFocus, createKnobFeel, createPresence, createSysexAssembler } from "./surface_core.mjs";
 +import { packetize } from "./e16_protocol.mjs";
@@ -438,13 +439,18 @@ index 0000000..7ab2188
 +import { createMixer, VOLUME_MAX } from "./e16_mixer.mjs";
 +import { createCustomLayout } from "./layout_custom.mjs";
 +import { formatParamValue } from "./param_format.mjs";
-+import { SMK_ACTION as A, SMK_FLAG, SMK_MODE as M, SMK_OP as O, SMK_TRANSPORT, SMK_VERSION,
-+    SMK_MAX_MESSAGE, parseSmkBody, smkAscii, smkMessage } from "./smk37_protocol.mjs";
++import { SMK_ACTION as A, SMK_FLAG, SMK_MODE as M, SMK_OP as O, SMK_TEXT, SMK_TRANSPORT, SMK_VERSION,
++    SMK_MAX_MESSAGE, SMK_MAX_PAYLOAD, parseSmkBody, smkAscii, smkMessage } from "./smk37_protocol.mjs";
 +
 +const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
 +const mod = (n, size) => ((n % size) + size) % size;
 +const baseModes = ["Instrument", "Mixer", "Browser", "Drums"];
 +const RESEND_MS = 2000;
++/* 6-bit RGB. Slot colours until Move's track palette is verified. */
++const SLOT_COLORS = [[4, 16, 63], [6, 48, 6], [48, 38, 0], [63, 18, 0]];
++const dim = (rgb) => rgb.map((c) => Math.round(c / 5));
++const OFF = [0, 0, 0];
++const EMPTY = [2, 2, 2];
 +
 +export function createSmk37Surface(io) {
 +    const { now, send, makeController, chainOf, followFocusOf } = io;
@@ -486,6 +492,9 @@ index 0000000..7ab2188
 +    let channel = 0;
 +    let channelAt = -Infinity;
 +    let playing = false;
++    let overview = false;
++    let slotInfo = [];
++    let slotInfoAt = -Infinity;
 +    let playingAt = -Infinity;
 +    let lastFragment = -Infinity;
 +    let assembler;
@@ -517,6 +526,8 @@ index 0000000..7ab2188
 +        infoAt = -Infinity;
 +        channelAt = -Infinity;
 +        playingAt = -Infinity;
++        overview = false;
++        slotInfoAt = -Infinity;
 +        faderPositions = [null, null, null, null];
 +        pickup = [false, false, false, false];
 +    }
@@ -563,6 +574,10 @@ index 0000000..7ab2188
 +    }
 +
 +    function turn(i, delta) {
++        if (overview) {
++            if (i === 0 && !focus.follow) focus.enterSlot(mod(focus.slot + Math.sign(delta), 4));
++            return;
++        }
 +        if (enumPicker) { enumPicker.index = mod(enumPicker.index + delta, enumPicker.options.length); return; }
 +        if (mode === M.MIXER) mixer.turn(i + (shift && i >= 4 ? 4 : 0), delta, shift && i < 4);
 +        else if (mode === M.BROWSER) {
@@ -583,6 +598,11 @@ index 0000000..7ab2188
 +            playingAt = now() + 60;
 +        }
 +        if (key === A.SLOT && value < 4 && !focus.follow) { enumPicker = null; focus.enterSlot(value); }
++        if (key === A.OVERVIEW && value <= 1) {
++            overview = !!value;
++            enumPicker = null;
++            slotInfoAt = -Infinity;
++        }
 +        if (key === A.PAGE && value <= 1) movePage(value ? 1 : -1);
 +        if (key === A.COMPONENT && value <= 1) { enumPicker = null; jumpComponent(value ? 1 : -1); }
 +        if (key === A.MODE && value < baseModes.length) {
@@ -651,7 +671,56 @@ index 0000000..7ab2188
 +        if (msg.op === O.ACTION) action(a, b);
 +    }
 +
++    function slotSummary(sl) {
++        /* Fits the 12-byte value: "8 MIDI, 8 FX". */
++        const parts = [];
++        const midi = sl.midiFx?.filter(Boolean).length || 0;
++        const fx = sl.fx?.filter(Boolean).length || 0;
++        if (midi) parts.push(midi + " MIDI");
++        if (fx) parts.push(fx + " FX");
++        return parts.join(", ") || "No effects";
++    }
++
++    function overviewCells() {
++        const slots = chainOf().slots;
++        const rows = ["Project", "", ["Slots", "Slot " + (focus.slot + 1)], ...Array(8).fill("")];
++        for (let i = 0; i < 4; i++) {
++            const sl = slots[i] || {};
++            const name = sl.synth ? slotInfo[i]?.name || sl.synth : "(empty)";
++            const row = [(i + 1) + " " + name, sl.synth ? slotInfo[i]?.preset || "" : ""];
++            rows[3 + i] = i === focus.slot ? { cursor: true, row } : row;
++        }
++        rows[8] = ["Chain", slotSummary(slots[focus.slot] || {})];
++        return rows;
++    }
++
++    function padColors(view) {
++        const slots = chainOf().slots;
++        const pads = Array.from({ length: 16 }, () => OFF);
++        const slotColor = (i) => !slots[i]?.synth ? EMPTY
++            : i === focus.slot ? SLOT_COLORS[i] : dim(SLOT_COLORS[i]);
++        if (mode === M.DRUM && !shift && !overview) {
++            return pads.map(() => dim(SLOT_COLORS[focus.slot]));
++        }
++        for (let i = 0; i < 4; i++) pads[i] = slotColor(i);
++        if (overview) return pads;
++        for (let i = 0; i < 4; i++) pads[4 + i] = i === mode ? [40, 40, 40] : [5, 5, 5];
++        for (let i = 0; i < 8; i++) {
++            if (mode === M.MIXER) {
++                const on = mixer.tracks[i & 3][i < 4 ? "muted" : "soloed"];
++                pads[8 + i] = on === null ? EMPTY : i < 4 ? (on ? [63, 8, 0] : [6, 2, 0])
++                    : (on ? [50, 40, 0] : [6, 5, 0]);
++            } else if (mode === M.BROWSER) {
++                pads[8 + i] = [4, 4, 4];
++            } else if (view.cells[i]) {
++                pads[8 + i] = [10, 10, 10];
++            }
++        }
++        return pads;
++    }
++
 +    function textCells(view, t) {
++        if (overview) return encodeRows(overviewCells());
 +        const rows = [focusInfo.name || lastModule || "Empty slot", focusInfo.preset,
 +            baseModes[mode], ...Array(8).fill("")];
 +        if (mode === M.BROWSER) {
@@ -680,9 +749,18 @@ index 0000000..7ab2188
 +            rows[4] = (enumPicker.index + 1) + "/" + enumPicker.options.length;
 +            rows.fill("", 5);
 +        } else if (notice && t < noticeUntil) rows[2] = notice;
-+        return rows.map((row) => Array.isArray(row)
-+            ? [...smkAscii(row[0] ?? "", 11), 31, ...smkAscii(row[1] ?? "", 12)]
-+            : smkAscii(row ?? ""));
++        return encodeRows(rows);
++    }
++
++    function encodeRows(rows) {
++        return rows.map((entry) => {
++            const cursor = entry?.cursor ? [SMK_TEXT.CURSOR] : [];
++            const row = entry?.cursor ? entry.row : entry;
++            const room = 11 - cursor.length;
++            return Array.isArray(row)
++                ? [...cursor, ...smkAscii(row[0] ?? "", room), SMK_TEXT.VALUE, ...smkAscii(row[1] ?? "", 12)]
++                : [...cursor, ...smkAscii(row ?? "", SMK_MAX_PAYLOAD - 2 - cursor.length)];
++        });
 +    }
 +
 +    function tick() {
@@ -741,14 +819,20 @@ index 0000000..7ab2188
 +            if (channel) channelsUsed.add(channel);
 +            channelAt = t + 650;
 +        }
++        if (overview && t >= slotInfoAt) {
++            const slots = chain.slots;
++            slotInfo = [0, 1, 2, 3].map((i) => slots[i]?.synth ? io.info?.(i, "synth") || {} : {});
++            slotInfoAt = t + 700;
++        }
 +        if (t >= playingAt) {
 +            playing = !!io.playing?.();
 +            playingAt = t + 100;
 +        }
 +        const mask = (key) => mixer.tracks.reduce((m, tr, i) => m | ((tr[key] === true ? 1 : 0) << i), 0);
 +        const state = [focus.slot, mode, Math.min(page, 127), Math.min(pages, 127),
-+            transport, mask("muted"), mask("soloed"), channel, playing ? SMK_FLAG.PLAYING : 0];
-+        const context = [lastScope, ...state.slice(0, 5), shift, !!customActive(), !!enumPicker].join("/");
++            transport, mask("muted"), mask("soloed"), channel,
++            (playing ? SMK_FLAG.PLAYING : 0) | (overview ? SMK_FLAG.LIST : 0)];
++        const context = [lastScope, ...state.slice(0, 5), shift, !!customActive(), !!enumPicker, overview].join("/");
 +        if (context !== lastState) {
 +            if (!emit(O.STATE, [((revision + 1) & 127), ...state])) return;
 +            revision = (revision + 1) & 127;
@@ -766,14 +850,18 @@ index 0000000..7ab2188
 +            if (t >= refreshAt) { sent = []; sent.state = stateKey; refreshAt = t + RESEND_MS; }
 +            return;
 +        }
-+        const rows = textCells(view, t);
-+        for (let n = 0; n < rows.length; n++) {
-+            const i = (nextText + n) % rows.length;
-+            const key = rows[i].join(",");
++        /* Text fields, then the two pad banks, one changed frame per tick. */
++        const pads = padColors(view);
++        const frames = [...textCells(view, t).map((row, i) => [O.TEXT, [revision, i, ...row]]),
++            ...[0, 1].map((bank) => [O.PADS, [bank, ...pads.slice(bank * 8, bank * 8 + 8).flat()]])];
++        for (let n = 0; n < frames.length; n++) {
++            const i = (nextText + n) % frames.length;
++            const [op, payload] = frames[i];
++            const key = payload.join(",");
 +            if (key === sent[i]) continue;
-+            if (emit(O.TEXT, [revision, i, ...rows[i]])) {
++            if (emit(op, payload)) {
 +                sent[i] = key;
-+                nextText = (i + 1) % rows.length;
++                nextText = (i + 1) % frames.length;
 +            }
 +            break;
 +        }
@@ -866,10 +954,10 @@ index 76a3364..3ce67ea 100755
  
 diff --git a/tests/host/test_smk37_surface.sh b/tests/host/test_smk37_surface.sh
 new file mode 100755
-index 0000000..3140e1b
+index 0000000..c896473
 --- /dev/null
 +++ b/tests/host/test_smk37_surface.sh
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,58 @@
 +#!/usr/bin/env bash
 +set -euo pipefail
 +cd "$(dirname "$0")/../.."
@@ -919,6 +1007,10 @@ index 0000000..3140e1b
 +assert.deepEqual(smkAscii("Écho éé"), [69, 99, 104, 111, 32, 101, 101]);
 +assert.equal(SMK_ACTION.TRANSPORT, 8);
 +assert.deepEqual(SMK_TRANSPORT, { PLAY: 0, RECORD: 1 });
++assert.equal(SMK_OP.PADS, 5);
++assert.equal(SMK_ACTION.OVERVIEW, 9);
++/* A full pad bank fits one frame: bank + 8 x RGB. */
++assert.equal(packetize(smkMessage(SMK_OP.PADS, 129, Array(25).fill(63))).length <= ATOMIC_MAX_PACKETS * 4, true);
 +JS
 +# Transport is a cable-0 tap of Move's Play (CC 85) and Record (CC 86) buttons.
 +grep -q 'const cc = which === "record" ? 86 : 85;' src/shadow/shadow_ui.js

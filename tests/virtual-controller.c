@@ -49,6 +49,8 @@ static void render(void)
         }
         putchar('"');
     }
+    fputs("],\"pads\":[", stdout);
+    for (unsigned i = 0; i < 16; ++i) printf("%s%u", i ? "," : "", (unsigned)schwung_remote_pad(i));
     fputs("]}", stdout);
 }
 
@@ -63,6 +65,7 @@ int main(void)
         fputs("{\"midi\":[", stdout);
         if (!strcmp(verb, "arm")) schwung_remote_arm(take(&cursor));
         else if (!strcmp(verb, "advance")) { time_ms += take(&cursor); schwung_remote_poll(); }
+        else if (!strcmp(verb, "wait")) time_ms += take(&cursor);
         else if (!strcmp(verb, "event")) {
             unsigned kind = take(&cursor), id = take(&cursor);
             schwung_remote_event(kind, id, (int)take(&cursor));
